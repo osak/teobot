@@ -185,13 +185,15 @@ func (t *Teobot) describeUser(ctx context.Context, q *db.Queries, row db.User) (
 
 // MergeUsers merges the user `fromID` into `intoID`. All platform accounts and messages associated with `fromID`
 // are reassigned to `intoID`, and `fromID` is deleted. The name of `intoID` is kept.
+// The bot user cannot be either side of a merge.
 // Returns the summary of the merged user.
 func (t *Teobot) MergeUsers(ctx context.Context, intoID, fromID uuid.UUID) (*UserSummary, error) {
 	if intoID == fromID {
 		return nil, fmt.Errorf("cannot merge a user into itself")
 	}
-	if fromID == t.user.ID {
-		return nil, fmt.Errorf("cannot merge the bot user into another user")
+	// Merging involving the bot user would make human messages be treated as the bot's (or vice versa).
+	if fromID == t.user.ID || intoID == t.user.ID {
+		return nil, fmt.Errorf("cannot merge the bot user with another user")
 	}
 
 	var summary *UserSummary

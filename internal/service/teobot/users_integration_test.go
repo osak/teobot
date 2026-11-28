@@ -116,7 +116,10 @@ func TestIntegrationResolveAndMergeUsers(t *testing.T) {
 
 	// Merge discord user into mastodon user.
 	if _, err := bot.MergeUsers(ctx, mUser.ID, bot.BotUser().ID); err == nil {
-		t.Fatal("merging the bot user must fail")
+		t.Fatal("merging the bot user into another user must fail")
+	}
+	if _, err := bot.MergeUsers(ctx, bot.BotUser().ID, dUser.ID); err == nil {
+		t.Fatal("merging a user into the bot user must fail")
 	}
 	merged, err := bot.MergeUsers(ctx, mUser.ID, dUser.ID)
 	if err != nil {

@@ -118,6 +118,31 @@ func (q *Queries) CreateChatgptThreadRel(ctx context.Context, arg CreateChatgptT
 	return err
 }
 
+const createDiscordMessageLocation = `-- name: CreateDiscordMessageLocation :exec
+INSERT INTO discord_message_locations (chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility)
+VALUES($1, $2, $3, $4, $5)
+ON CONFLICT (chatgpt_message_id) DO NOTHING
+`
+
+type CreateDiscordMessageLocationParams struct {
+	ChatgptMessageID uuid.UUID
+	GuildID          pgtype.Text
+	ChannelID        string
+	ScopeChannelID   string
+	Visibility       string
+}
+
+func (q *Queries) CreateDiscordMessageLocation(ctx context.Context, arg CreateDiscordMessageLocationParams) error {
+	_, err := q.db.Exec(ctx, createDiscordMessageLocation,
+		arg.ChatgptMessageID,
+		arg.GuildID,
+		arg.ChannelID,
+		arg.ScopeChannelID,
+		arg.Visibility,
+	)
+	return err
+}
+
 const createDiscordMessageMapping = `-- name: CreateDiscordMessageMapping :exec
 INSERT INTO discord_message_mappings (discord_message_id, discord_channel_id, chatgpt_message_id)
 VALUES($1, $2, $3)
@@ -325,6 +350,61 @@ func (q *Queries) GetChatgptThreadRels(ctx context.Context, chatgptMessageID uui
 	return items, nil
 }
 
+const getDiscordMessageLocation = `-- name: GetDiscordMessageLocation :one
+SELECT chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility, created_at, updated_at
+FROM discord_message_locations
+WHERE chatgpt_message_id = $1
+`
+
+func (q *Queries) GetDiscordMessageLocation(ctx context.Context, chatgptMessageID uuid.UUID) (DiscordMessageLocation, error) {
+	row := q.db.QueryRow(ctx, getDiscordMessageLocation, chatgptMessageID)
+	var i DiscordMessageLocation
+	err := row.Scan(
+		&i.ChatgptMessageID,
+		&i.GuildID,
+		&i.ChannelID,
+		&i.ScopeChannelID,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getDiscordMessageLocationsByMessageIds = `-- name: GetDiscordMessageLocationsByMessageIds :many
+SELECT chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility, created_at, updated_at
+FROM discord_message_locations
+WHERE chatgpt_message_id = ANY($1::uuid[])
+`
+
+func (q *Queries) GetDiscordMessageLocationsByMessageIds(ctx context.Context, messageIds []uuid.UUID) ([]DiscordMessageLocation, error) {
+	rows, err := q.db.Query(ctx, getDiscordMessageLocationsByMessageIds, messageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DiscordMessageLocation
+	for rows.Next() {
+		var i DiscordMessageLocation
+		if err := rows.Scan(
+			&i.ChatgptMessageID,
+			&i.GuildID,
+			&i.ChannelID,
+			&i.ScopeChannelID,
+			&i.Visibility,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getFullChatgptMessagesByThreadId = `-- name: GetFullChatgptMessagesByThreadId :many
 SELECT chatgpt_messages.id, chatgpt_messages.message_type, chatgpt_messages.json_body, chatgpt_messages.user_name, chatgpt_messages.mastodon_status_id, chatgpt_messages.created_at, chatgpt_messages.updated_at, chatgpt_messages.timestamp, chatgpt_messages.privacy_level, chatgpt_messages.user_id, chatgpt_messages.channel_type
 FROM chatgpt_messages
@@ -494,17 +574,24 @@ func (q *Queries) GetRecentChatgptMessages(ctx context.Context, limit int32) ([]
 	return items, nil
 }
 
-const getRecentFullChatgptMessages = `-- name: GetRecentFullChatgptMessages :many
+const getRecentFullChatgptMessagesBefore = `-- name: GetRecentFullChatgptMessagesBefore :many
 SELECT id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id, channel_type
 FROM chatgpt_messages
 WHERE message_type != 'pseudo_message'
-AND privacy_level != 'private'
-ORDER BY timestamp DESC
-LIMIT $1
+AND timestamp IS NOT NULL
+AND (timestamp, id) < ($1::timestamptz, $2::uuid)
+ORDER BY timestamp DESC, id DESC
+LIMIT $3
 `
 
-func (q *Queries) GetRecentFullChatgptMessages(ctx context.Context, limit int32) ([]ChatgptMessage, error) {
-	rows, err := q.db.Query(ctx, getRecentFullChatgptMessages, limit)
+type GetRecentFullChatgptMessagesBeforeParams struct {
+	BeforeTimestamp pgtype.Timestamptz
+	BeforeID        uuid.UUID
+	MaxRows         int32
+}
+
+func (q *Queries) GetRecentFullChatgptMessagesBefore(ctx context.Context, arg GetRecentFullChatgptMessagesBeforeParams) ([]ChatgptMessage, error) {
+	rows, err := q.db.Query(ctx, getRecentFullChatgptMessagesBefore, arg.BeforeTimestamp, arg.BeforeID, arg.MaxRows)
 	if err != nil {
 		return nil, err
 	}

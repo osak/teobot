@@ -10,7 +10,6 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
-	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -91,15 +90,8 @@ func (app *app) runMastodon(ctx context.Context) error {
 }
 
 func (app *app) runDiscord(ctx context.Context) error {
-	var publicGuildIDs []string
-	for _, id := range strings.Split(app.env.DiscordPublicGuildIDs, ",") {
-		if id = strings.TrimSpace(id); id != "" {
-			publicGuildIDs = append(publicGuildIDs, id)
-		}
-	}
 	binding, err := discord.NewTeobotBinding(ctx, app.teobot, discord.Config{
-		Token:          app.env.DiscordBotToken,
-		PublicGuildIDs: publicGuildIDs,
+		Token: app.env.DiscordBotToken,
 	})
 	if err != nil {
 		return err
@@ -201,6 +193,7 @@ User reference is one of:
 func (app *app) doTalk(args []string) error {
 	fs := flag.NewFlagSet("talk", flag.ContinueOnError)
 	replyToStr := fs.String("reply-to", "", "Reply to message ID")
+	visibility := fs.String("visibility", teobot.MastodonVisibilityPublic, "Mastodon visibility of the response, which decides the context allowed")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -216,7 +209,7 @@ func (app *app) doTalk(args []string) error {
 		replyTo = uuid.MustParse(*replyToStr)
 	}
 
-	resp, err := app.teobot.Talk(context.Background(), replyTo, &message)
+	resp, err := app.teobot.Talk(context.Background(), replyTo, &message, teobot.MastodonDestination(*visibility))
 	if err != nil {
 		return err
 	}

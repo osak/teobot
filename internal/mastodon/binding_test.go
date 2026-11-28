@@ -65,3 +65,33 @@ func TestConvertToMessage(t *testing.T) {
 		}
 	}
 }
+
+func TestReplyVisibility(t *testing.T) {
+	testCases := []struct {
+		name      string
+		status    string
+		ancestors []string
+		expected  string
+	}{
+		{"no thread", "public", nil, "public"},
+		{"unlisted status", "unlisted", nil, "unlisted"},
+		{"public reply in followers-only thread", "public", []string{"public", "private"}, "private"},
+		{"public reply in direct thread", "public", []string{"direct", "public"}, "direct"},
+		{"unlisted ancestor", "public", []string{"public", "unlisted"}, "unlisted"},
+		{"narrowest of the status", "direct", []string{"public"}, "direct"},
+		{"unknown visibility", "public", []string{"limited"}, "direct"},
+		{"empty visibility", "", nil, "direct"},
+	}
+	for _, tc := range testCases {
+		var tree *Context
+		if tc.ancestors != nil {
+			tree = &Context{}
+			for _, v := range tc.ancestors {
+				tree.Ancestors = append(tree.Ancestors, &Status{Visibility: v})
+			}
+		}
+		if got := replyVisibility(&Status{Visibility: tc.status}, tree); got != tc.expected {
+			t.Errorf("%s: got %s, want %s", tc.name, got, tc.expected)
+		}
+	}
+}

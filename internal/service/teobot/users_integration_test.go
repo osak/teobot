@@ -73,22 +73,33 @@ func TestIntegrationResolveAndMergeUsers(t *testing.T) {
 
 	// Save a thread from each platform.
 	now := time.Now()
+	discordLoc := DiscordLocation{
+		GuildID: "g_" + suffix, ChannelID: "thread_" + suffix, ScopeChannelID: "ch_" + suffix, Visibility: DiscordVisibilityPublic,
+	}
 	for _, m := range []Message{
-		{Text: "from mastodon", User: mUser, Timestamp: now, Channel: ChannelTypeMastodon, PrivacyLevel: PrivacyLevelPublic},
+		{Text: "from mastodon", User: mUser, Timestamp: now, Channel: ChannelTypeMastodon, PrivacyLevel: PrivacyLevelPublic,
+			ImageUrls: []string{"https://example.com/saved.png"}, TransientImageUrls: []string{"https://example.com/transient.png"}},
 		{Text: "from discord", User: dUser, Timestamp: now, Channel: ChannelTypeDiscord, PrivacyLevel: PrivacyLevelPrivate,
-			RawMeta: map[ChannelType]any{ChannelTypeDiscord: map[string]string{"message_id": "msg_" + suffix, "channel_id": "ch_" + suffix}}},
+			Discord: &DiscordMeta{MessageID: "msg_" + suffix, Location: discordLoc}},
 	} {
 		if _, err := bot.ImportThread(ctx, &Thread{Messages: []Message{m}}); err != nil {
 			t.Fatal(err)
 		}
 	}
 
-	history, err := bot.loadConversationHistory(ctx, mUser)
+	history, err := bot.loadConversationHistory(ctx, mUser, MastodonDestination(MastodonVisibilityPublic))
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(history) != 1 {
 		t.Fatalf("expected 1 thread for mastodon user before merge, got %d", len(history))
+	}
+	// Only the saved images are restored.
+	if images := history[0].Messages[0].ImageUrls; len(images) != 1 || images[0] != "https://example.com/saved.png" {
+		t.Fatalf("unexpected images: %v", images)
+	}
+	if transient := history[0].Messages[0].TransientImageUrls; len(transient) != 0 {
+		t.Fatalf("transient images must not be saved: %v", transient)
 	}
 
 	// Discord message mapping is recorded and the channel is restored.
@@ -96,8 +107,13 @@ func TestIntegrationResolveAndMergeUsers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if found == nil || found.Channel != ChannelTypeDiscord || found.User.ID != dUser.ID {
+	if found == nil || found.Channel != ChannelTypeDiscord || found.User.ID != dUser.ID || found.PrivacyLevel != PrivacyLevelPrivate {
 		t.Fatalf("unexpected message found by discord id: %+v", found)
+	}
+
+	// The location of the discord message is recorded and restored.
+	if found.Discord == nil || found.Discord.Location != discordLoc {
+		t.Fatalf("unexpected location: %+v", found.Discord)
 	}
 
 	// Extending the thread from the discord message keeps it in the same thread.
@@ -112,6 +128,24 @@ func TestIntegrationResolveAndMergeUsers(t *testing.T) {
 	}
 	if len(inThread) != 2 || !isBotUser(inThread[1].User, bot.BotUser()) {
 		t.Fatalf("unexpected thread after extension: %+v", inThread)
+	}
+
+	// Recording a bot post saves the location and the message mappings.
+	if err := bot.RecordDiscordPost(ctx, inThread[1].ID, discordLoc, "post1_"+suffix, "post2_"+suffix); err != nil {
+		t.Fatal(err)
+	}
+	botLoc, err := bot.queries.GetDiscordMessageLocation(ctx, inThread[1].ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if botLoc.GuildID.String != "g_"+suffix || botLoc.ScopeChannelID != "ch_"+suffix || botLoc.Visibility != "public" {
+		t.Fatalf("unexpected bot post location: %+v", botLoc)
+	}
+	for _, id := range []string{"post1_" + suffix, "post2_" + suffix} {
+		m, err := bot.FindMessageByDiscordMessageID(ctx, id)
+		if err != nil || m == nil || m.ID != inThread[1].ID {
+			t.Fatalf("discord message %s should map to the bot post: %v, %v", id, m, err)
+		}
 	}
 
 	// Merge discord user into mastodon user.
@@ -137,7 +171,7 @@ func TestIntegrationResolveAndMergeUsers(t *testing.T) {
 	if d2.ID != mUser.ID {
 		t.Fatalf("discord user should resolve to merged user %s, got %s", mUser.ID, d2.ID)
 	}
-	history, err = bot.loadConversationHistory(ctx, d2)
+	history, err = bot.loadConversationHistory(ctx, d2, DiscordDestination(discordLoc))
 	if err != nil {
 		t.Fatal(err)
 	}

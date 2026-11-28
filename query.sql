@@ -41,13 +41,14 @@ WHERE chatgpt_threads_rel.thread_id = $1
   AND message_type != 'pseudo_message'
 ORDER BY chatgpt_threads_rel.sequence_num;
 
--- name: GetRecentFullChatgptMessages :many
+-- name: GetRecentFullChatgptMessagesBefore :many
 SELECT *
 FROM chatgpt_messages
 WHERE message_type != 'pseudo_message'
-AND privacy_level != 'private'
-ORDER BY timestamp DESC
-LIMIT $1;
+AND timestamp IS NOT NULL
+AND (timestamp, id) < (sqlc.arg(before_timestamp)::timestamptz, sqlc.arg(before_id)::uuid)
+ORDER BY timestamp DESC, id DESC
+LIMIT sqlc.arg(max_rows);
 
 -- name: CreateChatgptThreadRel :exec
 INSERT INTO chatgpt_threads_rel (
@@ -189,3 +190,18 @@ SELECT chatgpt_messages.*
 FROM chatgpt_messages
 INNER JOIN discord_message_mappings AS dmm ON chatgpt_messages.id = dmm.chatgpt_message_id
 WHERE dmm.discord_message_id = $1;
+
+-- name: CreateDiscordMessageLocation :exec
+INSERT INTO discord_message_locations (chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility)
+VALUES($1, $2, $3, $4, $5)
+ON CONFLICT (chatgpt_message_id) DO NOTHING;
+
+-- name: GetDiscordMessageLocation :one
+SELECT *
+FROM discord_message_locations
+WHERE chatgpt_message_id = $1;
+
+-- name: GetDiscordMessageLocationsByMessageIds :many
+SELECT *
+FROM discord_message_locations
+WHERE chatgpt_message_id = ANY(sqlc.arg(message_ids)::uuid[]);

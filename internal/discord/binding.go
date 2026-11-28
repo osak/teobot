@@ -2,12 +2,9 @@ package discord
 
 import (
 	"context"
-	"encoding/base64"
 	"errors"
 	"fmt"
-	"io"
 	"log/slog"
-	"net/http"
 	"regexp"
 	"slices"
 	"strings"
@@ -27,8 +24,8 @@ const (
 	maxMessageLen = 1900
 	// maxReconcileDepth is the max number of ancestor messages to import when reconstructing a reply chain.
 	maxReconcileDepth = 20
-	// maxInlineImageBytes is the max size of an image attachment to be passed to the bot.
-	maxInlineImageBytes = 5 << 20
+	// maxImageBytes is the max size of an image attachment to be passed to the bot.
+	maxImageBytes = 5 << 20
 	// typingInterval is the interval to resend typing indicator. The indicator lasts for 10 seconds.
 	typingInterval = 8 * time.Second
 )
@@ -41,22 +38,19 @@ type API interface {
 	ChannelMessage(channelID, messageID string, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	ChannelMessageSendComplex(channelID string, data *discordgo.MessageSend, options ...discordgo.RequestOption) (*discordgo.Message, error)
 	ChannelTyping(channelID string, options ...discordgo.RequestOption) error
+	Channel(channelID string, options ...discordgo.RequestOption) (*discordgo.Channel, error)
+	GuildRoles(guildID string, options ...discordgo.RequestOption) ([]*discordgo.Role, error)
 }
 
 type Config struct {
 	Token string
-	// PublicGuildIDs is the list of guilds whose messages are treated as public.
-	// Messages in other guilds and DMs are treated as private, so they are not shared with other users as context.
-	PublicGuildIDs []string
 }
 
 type TeobotBinding struct {
-	teobot       *teobot.Teobot
-	session      *discordgo.Session
-	api          API
-	botUserID    string
-	publicGuilds map[string]bool
-	httpClient   *http.Client
+	teobot    *teobot.Teobot
+	session   *discordgo.Session
+	api       API
+	botUserID string
 
 	// mu serializes message handling, because discordgo calls handlers concurrently.
 	mu sync.Mutex
@@ -81,18 +75,11 @@ func NewTeobotBinding(ctx context.Context, t *teobot.Teobot, cfg Config) (*Teobo
 		return nil, fmt.Errorf("map discord bot user: %w", err)
 	}
 
-	publicGuilds := make(map[string]bool)
-	for _, id := range cfg.PublicGuildIDs {
-		publicGuilds[id] = true
-	}
-
 	return &TeobotBinding{
-		teobot:       t,
-		session:      session,
-		api:          session,
-		botUserID:    me.ID,
-		publicGuilds: publicGuilds,
-		httpClient:   &http.Client{Timeout: 30 * time.Second},
+		teobot:    t,
+		session:   session,
+		api:       session,
+		botUserID: me.ID,
 	}, nil
 }
 
@@ -163,8 +150,9 @@ func isReply(m *discordgo.Message) bool {
 		m.MessageReference.MessageID != ""
 }
 
-func (b *TeobotBinding) privacyLevel(m *discordgo.Message) teobot.PrivacyLevel {
-	if m.GuildID != "" && b.publicGuilds[m.GuildID] {
+// privacyLevel converts the visibility of a Discord location to the privacy level of a message.
+func privacyLevel(loc teobot.DiscordLocation) teobot.PrivacyLevel {
+	if loc.Visibility == teobot.DiscordVisibilityPublic {
 		return teobot.PrivacyLevelPublic
 	}
 	return teobot.PrivacyLevelPrivate
@@ -194,84 +182,53 @@ func (b *TeobotBinding) describeLocation(m *discordgo.Message) string {
 	return location
 }
 
-func (b *TeobotBinding) convertToMessage(ctx context.Context, m *discordgo.Message, user *teobot.User) *teobot.Message {
+func (b *TeobotBinding) convertToMessage(m *discordgo.Message, user *teobot.User, loc teobot.DiscordLocation) *teobot.Message {
 	isBot := m.Author != nil && m.Author.ID == b.botUserID
 
 	text := m.ContentWithMentionsReplaced()
 	var imageUrls []string
 	if !isBot {
 		text = leadingMentionsRe.ReplaceAllString(text, "")
-		privacy := b.privacyLevel(m)
 		text += "\n<metadata>\n"
 		text += fmt.Sprintf("Account: %s (%s)\n", m.Author.Username, m.Author.DisplayName())
 		text += fmt.Sprintf("Posted At: %s\n", m.Timestamp.Format(time.RFC3339))
 		text += fmt.Sprintf("Location: %s\n", b.describeLocation(m))
-		text += fmt.Sprintf("Visibility: %s\n", privacy)
+		text += fmt.Sprintf("Visibility: %s\n", privacyLevel(loc))
 		text += "</metadata>\n"
-		imageUrls = b.collectImages(ctx, m)
+		imageUrls = collectImages(m)
 	}
 
 	return &teobot.Message{
-		Text:         text,
-		ImageUrls:    imageUrls,
-		PrivacyLevel: b.privacyLevel(m),
-		User:         user,
-		Timestamp:    m.Timestamp,
-		Channel:      teobot.ChannelTypeDiscord,
+		Text: text,
+		// Discord attachment URLs expire after a while, so the images are shown to the model only when responding to
+		// this message and are not kept in the thread.
+		TransientImageUrls: imageUrls,
+		PrivacyLevel:       privacyLevel(loc),
+		User:               user,
+		Timestamp:          m.Timestamp,
+		Channel:            teobot.ChannelTypeDiscord,
+		Discord:            &teobot.DiscordMeta{MessageID: m.ID, Location: loc},
 		RawMeta: map[teobot.ChannelType]any{
-			teobot.ChannelTypeDiscord: map[string]string{
-				"message_id": m.ID,
-				"channel_id": m.ChannelID,
-			},
+			teobot.ChannelTypeDiscord: map[string]string{"message_id": m.ID},
 		},
 	}
 }
 
-// collectImages returns image attachments of the message as data URLs.
-// Discord attachment URLs expire after a while, so the images are inlined instead of keeping their URLs; otherwise
-// continuing an old thread would fail because the model cannot fetch the images in the thread.
-func (b *TeobotBinding) collectImages(ctx context.Context, m *discordgo.Message) []string {
+// collectImages returns the URLs of the image attachments of the message that the model accepts.
+func collectImages(m *discordgo.Message) []string {
 	var urls []string
 	for _, att := range m.Attachments {
 		contentType, _, _ := strings.Cut(att.ContentType, ";")
 		if !slices.Contains(supportedImageTypes, strings.TrimSpace(contentType)) {
 			continue
 		}
-		if att.Size > maxInlineImageBytes {
+		if att.Size > maxImageBytes {
 			slog.Warn("Skipping too large image", "attachmentID", att.ID, "size", att.Size)
 			continue
 		}
-		dataURL, err := b.fetchAsDataURL(ctx, att.URL, contentType)
-		if err != nil {
-			slog.Warn("Failed to fetch image attachment", "attachmentID", att.ID, "error", err)
-			continue
-		}
-		urls = append(urls, dataURL)
+		urls = append(urls, att.URL)
 	}
 	return urls
-}
-
-func (b *TeobotBinding) fetchAsDataURL(ctx context.Context, url string, contentType string) (string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return "", err
-	}
-	res, err := b.httpClient.Do(req)
-	if err != nil {
-		return "", err
-	}
-	defer res.Body.Close()
-	if res.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("unexpected status %d", res.StatusCode)
-	}
-	data, err := io.ReadAll(io.LimitReader(res.Body, maxInlineImageBytes+1))
-	if err != nil {
-		return "", err
-	}
-	if len(data) > maxInlineImageBytes {
-		return "", fmt.Errorf("image is larger than %d bytes", maxInlineImageBytes)
-	}
-	return "data:" + contentType + ";base64," + base64.StdEncoding.EncodeToString(data), nil
 }
 
 // fetchParent returns the message that m replies to, or nil if m is not a reply.
@@ -325,7 +282,9 @@ func (b *TeobotBinding) findReplyTarget(ctx context.Context, m *discordgo.Messag
 	}
 
 	// Import unknown messages in chronological order.
+	// Replies are always in the same channel, so the location is looked up once per channel.
 	slog.Info("Reconciling discord reply chain", slog.Int("unknownMessages", len(chain)), slog.Bool("hasAnchor", anchor != nil))
+	locations := map[string]teobot.DiscordLocation{}
 	var messages []teobot.Message
 	for i := len(chain) - 1; i >= 0; i-- {
 		dm := chain[i]
@@ -337,7 +296,12 @@ func (b *TeobotBinding) findReplyTarget(ctx context.Context, m *discordgo.Messag
 			slog.Error("Failed to resolve discord user", "userID", dm.Author.ID, "messageID", dm.ID, "error", err)
 			continue
 		}
-		message := b.convertToMessage(ctx, dm, user)
+		loc, ok := locations[dm.ChannelID]
+		if !ok {
+			loc = b.locate(dm)
+			locations[dm.ChannelID] = loc
+		}
+		message := b.convertToMessage(dm, user, loc)
 		message.ID = uuid.Must(uuid.NewV7())
 		messages = append(messages, *message)
 	}
@@ -357,7 +321,7 @@ func (b *TeobotBinding) findReplyTarget(ctx context.Context, m *discordgo.Messag
 	return &messages[len(messages)-1], nil
 }
 
-func (b *TeobotBinding) GenerateResponse(ctx context.Context, m *discordgo.Message) (*teobot.TalkResponse, error) {
+func (b *TeobotBinding) GenerateResponse(ctx context.Context, m *discordgo.Message, loc teobot.DiscordLocation) (*teobot.TalkResponse, error) {
 	var replyToMessageID uuid.UUID
 	replyTo, err := b.findReplyTarget(ctx, m)
 	if err != nil {
@@ -373,8 +337,8 @@ func (b *TeobotBinding) GenerateResponse(ctx context.Context, m *discordgo.Messa
 	}
 	slog.Info(fmt.Sprintf("resolved user: %v", *user))
 
-	message := b.convertToMessage(ctx, m, user)
-	return b.teobot.Talk(ctx, replyToMessageID, message)
+	message := b.convertToMessage(m, user, loc)
+	return b.teobot.Talk(ctx, replyToMessageID, message, teobot.DiscordDestination(loc))
 }
 
 // keepTyping shows the typing indicator in the channel until the returned function is called.
@@ -435,8 +399,11 @@ func (b *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResp
 }
 
 func (b *TeobotBinding) ReplyAndPost(ctx context.Context, m *discordgo.Message) error {
+	// The bot's response is posted in the same place as the message it replies to.
+	loc := b.locate(m)
+
 	stopTyping := b.keepTyping(m.ChannelID)
-	res, err := b.GenerateResponse(ctx, m)
+	res, err := b.GenerateResponse(ctx, m, loc)
 	stopTyping()
 	if err != nil {
 		return err
@@ -449,8 +416,8 @@ func (b *TeobotBinding) ReplyAndPost(ctx context.Context, m *discordgo.Message) 
 		for i, p := range posted {
 			ids[i] = p.ID
 		}
-		if recErr := b.teobot.RecordDiscordMessageIDs(ctx, res.Message.ID, m.ChannelID, ids...); recErr != nil {
-			return errors.Join(err, fmt.Errorf("record discord message ids: %w", recErr))
+		if recErr := b.teobot.RecordDiscordPost(ctx, res.Message.ID, loc, ids...); recErr != nil {
+			return errors.Join(err, fmt.Errorf("record discord post: %w", recErr))
 		}
 	}
 	return err

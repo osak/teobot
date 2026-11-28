@@ -2,6 +2,7 @@ package teobot
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/osak/teobot/internal/service/chatgpt"
@@ -29,7 +30,7 @@ func (m *Message) ToChatGptMessage(role chatgpt.Role) chatgpt.Message {
 	} else {
 		contents = append(contents, chatgpt.InputText{Text: m.ToInputText()})
 	}
-	for _, url := range m.ImageUrls {
+	for _, url := range slices.Concat(m.ImageUrls, m.TransientImageUrls) {
 		contents = append(contents, chatgpt.InputImage{ImageUrl: url, Detail: "auto"})
 	}
 	return chatgpt.Message{

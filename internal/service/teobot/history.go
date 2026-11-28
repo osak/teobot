@@ -33,7 +33,15 @@ func splitMeta(content string) (string, string) {
 	return content, ""
 }
 
-func (t *Teobot) loadConversationHistory(ctx context.Context, user *User) ([]*Thread, error) {
+const (
+	// recentMessagesLimit is the number of recent messages used as context.
+	recentMessagesLimit = 50
+	// recentMessagesMaxScan is the max number of recent messages examined to find the ones allowed at the destination.
+	recentMessagesMaxScan = 1000
+)
+
+// loadConversationHistory loads recent threads with the user that are allowed at the destination.
+func (t *Teobot) loadConversationHistory(ctx context.Context, user *User, dest Destination) ([]*Thread, error) {
 	var threadIds []uuid.UUID
 	var err error
 	if user.ID != uuid.Nil {
@@ -59,6 +67,10 @@ func (t *Teobot) loadConversationHistory(ctx context.Context, user *User) ([]*Th
 		if err != nil {
 			return nil, fmt.Errorf("load thread %v: %w", threadId, err)
 		}
+		if !dest.AllowsAll(ContextUserHistory, messages) {
+			slog.Debug("Skipping thread not allowed at the destination", "threadId", threadId)
+			continue
+		}
 
 		thread := Thread{
 			ID:       threadId,
@@ -69,8 +81,11 @@ func (t *Teobot) loadConversationHistory(ctx context.Context, user *User) ([]*Th
 	return threads, nil
 }
 
-func (t *Teobot) loadRecentMessages(ctx context.Context) ([]Message, error) {
-	return t.repository.LoadRecentMessages(ctx, 50)
+// loadRecentMessages loads recent messages with anyone that are allowed at the destination.
+func (t *Teobot) loadRecentMessages(ctx context.Context, dest Destination) ([]Message, error) {
+	return t.repository.LoadRecentMessages(ctx, recentMessagesLimit, recentMessagesMaxScan, func(m *Message) bool {
+		return dest.Allows(ContextRecent, m)
+	})
 }
 
 // ImportThread stores given thread in the DB.
@@ -169,9 +184,10 @@ func (t *Teobot) FindMessageByDiscordMessageID(ctx context.Context, discordMessa
 	return t.repository.LoadMessageByDiscordMessageID(ctx, discordMessageID)
 }
 
-// RecordDiscordMessageIDs records the Discord messages in which the teobot message has been posted.
-func (t *Teobot) RecordDiscordMessageIDs(ctx context.Context, messageID uuid.UUID, channelID string, discordMessageIDs ...string) error {
-	return t.repository.SaveDiscordMessageMappings(ctx, messageID, channelID, discordMessageIDs...)
+// RecordDiscordPost records where the teobot message has been posted on Discord: the location of the post and
+// the Discord messages that make up the post.
+func (t *Teobot) RecordDiscordPost(ctx context.Context, messageID uuid.UUID, location DiscordLocation, discordMessageIDs ...string) error {
+	return t.repository.SaveDiscordPost(ctx, messageID, location, discordMessageIDs...)
 }
 
 // ExtendThread stores given messages as a continuation of the existing message specified by anchorMessageID.

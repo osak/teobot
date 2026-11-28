@@ -49,12 +49,48 @@ func (r Repository) WithTransactionInLevel(ctx context.Context, isoLevel pgx.TxI
 	return tx.Commit(ctx)
 }
 
-func (r Repository) LoadRecentMessages(ctx context.Context, n int32) ([]Message, error) {
-	rows, err := r.queries.GetRecentFullChatgptMessages(ctx, n)
-	if err != nil {
-		return nil, fmt.Errorf("fetch recent thread ids: %v", err)
+// recentMessagesPageSize is the number of messages fetched at once by LoadRecentMessages.
+var recentMessagesPageSize = 100
+
+// LoadRecentMessages returns up to n most recent messages that satisfy the filter, newest first.
+// At most maxScan messages are examined, so that a long run of filtered-out messages doesn't make it scan the whole
+// table.
+func (r Repository) LoadRecentMessages(ctx context.Context, n int, maxScan int, filter func(*Message) bool) ([]Message, error) {
+	params := db.GetRecentFullChatgptMessagesBeforeParams{
+		BeforeTimestamp: pgtype.Timestamptz{InfinityModifier: pgtype.Infinity, Valid: true},
+		BeforeID:        uuid.Max,
+		MaxRows:         int32(recentMessagesPageSize),
 	}
-	return r.hydrateChatGptMessages(ctx, rows)
+	var result []Message
+	for scanned := 0; scanned < maxScan && len(result) < n; {
+		rows, err := r.queries.GetRecentFullChatgptMessagesBefore(ctx, params)
+		if err != nil {
+			return nil, fmt.Errorf("fetch recent messages: %w", err)
+		}
+		if len(rows) == 0 {
+			break
+		}
+		if remaining := maxScan - scanned; len(rows) > remaining {
+			rows = rows[:remaining]
+		}
+		scanned += len(rows)
+		messages, err := r.hydrateChatGptMessages(ctx, rows)
+		if err != nil {
+			return nil, err
+		}
+		for i := range messages {
+			if filter(&messages[i]) {
+				result = append(result, messages[i])
+				if len(result) == n {
+					break
+				}
+			}
+		}
+		last := rows[len(rows)-1]
+		params.BeforeTimestamp = last.Timestamp
+		params.BeforeID = last.ID
+	}
+	return result, nil
 }
 
 func (r Repository) LoadMessagesInThread(ctx context.Context, threadID uuid.UUID) ([]Message, error) {
@@ -87,24 +123,43 @@ func (r Repository) LoadMessageByDiscordMessageID(ctx context.Context, discordMe
 	return r.hydrateChatGptMessage(ctx, dbMessage)
 }
 
-// SaveDiscordMessageMappings associates Discord messages with a teobot message.
-func (r Repository) SaveDiscordMessageMappings(ctx context.Context, messageID uuid.UUID, channelID string, discordMessageIDs ...string) error {
+// SaveDiscordPost records where a teobot message has been posted on Discord: the location of the post and
+// the Discord messages that make up the post.
+func (r Repository) SaveDiscordPost(ctx context.Context, messageID uuid.UUID, location DiscordLocation, discordMessageIDs ...string) error {
 	tx, ok := txFromContext(ctx)
 	if !ok {
 		return r.WithTransactionInLevel(ctx, pgx.ReadCommitted, func(ctx context.Context) error {
-			return r.SaveDiscordMessageMappings(ctx, messageID, channelID, discordMessageIDs...)
+			return r.SaveDiscordPost(ctx, messageID, location, discordMessageIDs...)
 		})
 	}
 	qtx := r.queries.WithTx(tx)
+	if err := saveDiscordLocation(ctx, qtx, messageID, location); err != nil {
+		return err
+	}
 	for _, discordMessageID := range discordMessageIDs {
 		err := qtx.CreateDiscordMessageMapping(ctx, db.CreateDiscordMessageMappingParams{
 			DiscordMessageID: discordMessageID,
-			DiscordChannelID: channelID,
+			DiscordChannelID: location.ChannelID,
 			ChatgptMessageID: messageID,
 		})
 		if err != nil {
 			return fmt.Errorf("insert discord message mapping %s: %w", discordMessageID, err)
 		}
+	}
+	return nil
+}
+
+func saveDiscordLocation(ctx context.Context, qtx *db.Queries, messageID uuid.UUID, location DiscordLocation) error {
+	location = location.normalized()
+	err := qtx.CreateDiscordMessageLocation(ctx, db.CreateDiscordMessageLocationParams{
+		ChatgptMessageID: messageID,
+		GuildID:          pgtype.Text{String: location.GuildID, Valid: location.GuildID != ""},
+		ChannelID:        location.ChannelID,
+		ScopeChannelID:   location.ScopeChannelID,
+		Visibility:       string(location.Visibility),
+	})
+	if err != nil {
+		return fmt.Errorf("insert discord message location: %w", err)
 	}
 	return nil
 }
@@ -152,14 +207,19 @@ func (r Repository) SaveMessages(ctx context.Context, threadID uuid.UUID, messag
 		if err != nil {
 			return fmt.Errorf("insert message %d: %w", i, err)
 		}
-		if channelID, discordMessageID, ok := discordMetaOf(&message); ok {
-			err := qtx.CreateDiscordMessageMapping(ctx, db.CreateDiscordMessageMappingParams{
-				DiscordMessageID: discordMessageID,
-				DiscordChannelID: channelID,
-				ChatgptMessageID: dbMessage.ID,
-			})
-			if err != nil {
-				return fmt.Errorf("insert discord message mapping %d: %w", i, err)
+		if meta := message.Discord; meta != nil && meta.Location.ChannelID != "" {
+			if err := saveDiscordLocation(ctx, qtx, dbMessage.ID, meta.Location); err != nil {
+				return fmt.Errorf("message %d: %w", i, err)
+			}
+			if meta.MessageID != "" {
+				err := qtx.CreateDiscordMessageMapping(ctx, db.CreateDiscordMessageMappingParams{
+					DiscordMessageID: meta.MessageID,
+					DiscordChannelID: meta.Location.ChannelID,
+					ChatgptMessageID: dbMessage.ID,
+				})
+				if err != nil {
+					return fmt.Errorf("insert discord message mapping %d: %w", i, err)
+				}
 			}
 		}
 		err = qtx.CreateChatgptThreadRel(ctx, db.CreateChatgptThreadRelParams{
@@ -236,16 +296,6 @@ func (r Repository) buildCreateChatgptMessageParams(message Message) (*db.Create
 	}, nil
 }
 
-// discordMetaOf extracts Discord channel ID and message ID from the message's RawMeta.
-func discordMetaOf(message *Message) (channelID string, messageID string, ok bool) {
-	meta, ok := message.RawMeta[ChannelTypeDiscord].(map[string]string)
-	if !ok {
-		return "", "", false
-	}
-	channelID, messageID = meta["channel_id"], meta["message_id"]
-	return channelID, messageID, channelID != "" && messageID != ""
-}
-
 // isBotUser reports whether the user is the bot itself.
 // Messages saved before user_id was recorded don't have the user ID, so fall back to the name in that case.
 func isBotUser(user *User, bot *User) bool {
@@ -281,12 +331,29 @@ func (r Repository) hydrateChatGptMessages(ctx context.Context, cgMessages []db.
 		imagesByMessageID[mesID] = append(imagesByMessageID[mesID], image.Url)
 	}
 
+	locations, err := r.queries.GetDiscordMessageLocationsByMessageIds(ctx, mesIds)
+	if err != nil {
+		return nil, fmt.Errorf("load discord locations: %w", err)
+	}
+	locationsByMessageID := make(map[uuid.UUID]db.DiscordMessageLocation, len(locations))
+	for _, loc := range locations {
+		locationsByMessageID[loc.ChatgptMessageID] = loc
+	}
+
 	messages := make([]Message, len(cgMessages))
 	for i, cgMes := range cgMessages {
 		images := imagesByMessageID[cgMes.ID]
 		messages[i], err = parseChatGptMessage(cgMes, images)
 		if err != nil {
 			return nil, fmt.Errorf("parse chatgpt message: %w", err)
+		}
+		if loc, ok := locationsByMessageID[cgMes.ID]; ok && messages[i].Channel == ChannelTypeDiscord {
+			messages[i].Discord = &DiscordMeta{Location: DiscordLocation{
+				GuildID:        loc.GuildID.String,
+				ChannelID:      loc.ChannelID,
+				ScopeChannelID: loc.ScopeChannelID,
+				Visibility:     DiscordVisibility(loc.Visibility),
+			}.normalized()}
 		}
 	}
 
@@ -308,16 +375,22 @@ func parseChatGptMessage(chatgptMessage db.ChatgptMessage, images []string) (Mes
 	if chatgptMessage.UserID.Valid {
 		userID = chatgptMessage.UserID.Bytes
 	}
+	// Anything not explicitly public is private, including messages without the privacy level.
+	privacyLevel := PrivacyLevelPrivate
+	if chatgptMessage.PrivacyLevel.Valid && chatgptMessage.PrivacyLevel.String == string(PrivacyLevelPublic) {
+		privacyLevel = PrivacyLevelPublic
+	}
 	msg := Message{
 		ID: chatgptMessage.ID,
 		User: &User{
 			ID:   userID,
 			Name: chatgptMessage.UserName,
 		},
-		Text:      text,
-		Timestamp: chatgptMessage.Timestamp.Time,
-		ImageUrls: images,
-		Channel:   channel,
+		Text:         text,
+		PrivacyLevel: privacyLevel,
+		Timestamp:    chatgptMessage.Timestamp.Time,
+		ImageUrls:    images,
+		Channel:      channel,
 		RawMeta: map[ChannelType]any{
 			channel: rawMeta,
 		},

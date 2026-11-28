@@ -45,6 +45,16 @@ type ChatgptThreadsRel struct {
 	UpdatedAt        pgtype.Timestamptz
 }
 
+type DiscordMessageLocation struct {
+	ChatgptMessageID uuid.UUID
+	GuildID          pgtype.Text
+	ChannelID        string
+	ScopeChannelID   string
+	Visibility       string
+	CreatedAt        pgtype.Timestamptz
+	UpdatedAt        pgtype.Timestamptz
+}
+
 type DiscordMessageMapping struct {
 	DiscordMessageID string
 	DiscordChannelID string

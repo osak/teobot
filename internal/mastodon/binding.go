@@ -113,17 +113,45 @@ func (t *TeobotBinding) resolveUser(ctx context.Context, account *Account) (*teo
 	return t.teobot.ResolveMastodonUser(ctx, account.Acct)
 }
 
-// ReconcileThread reconciles the Mastodon reply tree for a given status ID.
-// The thread is built from the reply tree and saved to the database.
-// The resulting thread does NOT include the message specified by statusId.
-func (t *TeobotBinding) ReconcileThread(ctx context.Context, statusId string) (uuid.UUID, error) {
-	slog.Info("ReconcileThread", slog.String("statusId", statusId))
+// visibilityRank orders Mastodon visibilities from the widest to the narrowest.
+var visibilityRank = map[string]int{
+	teobot.MastodonVisibilityPublic:   0,
+	teobot.MastodonVisibilityUnlisted: 1,
+	teobot.MastodonVisibilityPrivate:  2,
+	teobot.MastodonVisibilityDirect:   3,
+}
 
-	// Get the Mastodon reply tree
-	tree, err := t.mastodon.GetReplyTree(statusId)
-	if err != nil {
-		return uuid.Nil, fmt.Errorf("failed to get reply tree for statusId=%s: %w", statusId, err)
+// narrowestVisibility returns the narrowest of the given visibilities. Unknown visibility is treated as direct.
+func narrowestVisibility(visibilities ...string) string {
+	narrowest := teobot.MastodonVisibilityPublic
+	for _, v := range visibilities {
+		rank, ok := visibilityRank[v]
+		if !ok {
+			return teobot.MastodonVisibilityDirect
+		}
+		if rank > visibilityRank[narrowest] {
+			narrowest = v
+		}
 	}
+	return narrowest
+}
+
+// replyVisibility returns the visibility of a reply to the status: the narrowest visibility in the thread, so that
+// the reply doesn't show the content of the thread to anyone who couldn't see it.
+func replyVisibility(status *Status, tree *Context) string {
+	visibilities := []string{status.Visibility}
+	if tree != nil {
+		for _, ancestor := range tree.Ancestors {
+			visibilities = append(visibilities, ancestor.Visibility)
+		}
+	}
+	return narrowestVisibility(visibilities...)
+}
+
+// ReconcileThread imports the ancestors in the reply tree to the database as a new thread.
+// The resulting thread does NOT include the status the reply tree was fetched for.
+func (t *TeobotBinding) ReconcileThread(ctx context.Context, tree *Context) (uuid.UUID, error) {
+	slog.Info("ReconcileThread", slog.Int("ancestors", len(tree.Ancestors)))
 
 	// Build messages history from the thread
 	var messages []teobot.Message
@@ -151,7 +179,7 @@ func (t *TeobotBinding) ReconcileThread(ctx context.Context, statusId string) (u
 	return threadID, nil
 }
 
-func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResponse, replyTo *Status) (*Status, error) {
+func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResponse, replyTo *Status, visibility string) (*Status, error) {
 	// Remove <responseMeta>...</responseMeta> section from the response
 	content := response.PostableText(ctx)
 
@@ -176,7 +204,7 @@ func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResp
 		body := fmt.Sprintf("@%s %s", replyTo.Account.Acct, text)
 		newStatus, err := t.mastodon.PostStatus(body, &PostStatusOpt{
 			ReplyToID:  inReplyToId,
-			Visibility: replyTo.Visibility,
+			Visibility: visibility,
 		})
 		if err != nil {
 			wrapped := fmt.Errorf("post status: %w", err)
@@ -191,32 +219,42 @@ func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResp
 	return lastStatus, nil
 }
 
-func (t *TeobotBinding) GenerateResponse(ctx context.Context, status *Status) (*teobot.TalkResponse, error) {
+// GenerateResponse generates the response to the status.
+// Returns the response and the visibility it must be posted with.
+func (t *TeobotBinding) GenerateResponse(ctx context.Context, status *Status) (*teobot.TalkResponse, string, error) {
 	// If `status` is a reply to any existing Mastodon thread, we use that fact for reconstructing the conversaion thread
 	// for the bot.
 	// If the status is very beginning of a conversation, replyToMessageID will remain null.
 	var replyToMessageID uuid.UUID
+	var tree *Context
 	if status.InReplyToID != "" {
 		slog.Debug(fmt.Sprintf("InReplyToID: %s", status.InReplyToID))
+		// The reply tree is needed to decide the visibility of the response, even if the thread is already known.
+		var err error
+		tree, err = t.mastodon.GetReplyTree(status.ID)
+		if err != nil {
+			return nil, "", fmt.Errorf("get reply tree for status %s: %w", status.ID, err)
+		}
+
 		// Find the teobot Message to reply to
 		replyToMessage, err := t.teobot.FindMessageByMastodonStatusID(ctx, status.InReplyToID)
 		if err != nil {
-			return nil, err
+			return nil, "", err
 		}
 		if replyToMessage == nil {
 			// The message is not a part of any known conversation threads - needs reconciliation before proceed.
-			_, err := t.ReconcileThread(ctx, status.ID)
+			_, err := t.ReconcileThread(ctx, tree)
 			if err != nil {
-				return nil, fmt.Errorf("reconcile %s: %w", status.InReplyToID, err)
+				return nil, "", fmt.Errorf("reconcile %s: %w", status.InReplyToID, err)
 			}
 
 			// Populate replyToMessage again. This time the message must have been stored in the DB.
 			replyToMessage, err = t.teobot.FindMessageByMastodonStatusID(ctx, status.InReplyToID)
 			if err != nil {
-				return nil, err
+				return nil, "", err
 			}
 			if replyToMessage == nil {
-				return nil, fmt.Errorf("post reconciliation")
+				return nil, "", fmt.Errorf("post reconciliation")
 			}
 		}
 		replyToMessageID = replyToMessage.ID
@@ -224,32 +262,33 @@ func (t *TeobotBinding) GenerateResponse(ctx context.Context, status *Status) (*
 
 	user, err := t.resolveUser(ctx, &status.Account)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 	slog.Info(fmt.Sprintf("resolved user: %v", *user))
 
 	// Convert the posted status to teobot Message
 	message, err := t.convertToMessage(status, user)
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
 
 	// Generate reply
-	res, err := t.teobot.Talk(ctx, replyToMessageID, message)
+	visibility := replyVisibility(status, tree)
+	res, err := t.teobot.Talk(ctx, replyToMessageID, message, teobot.MastodonDestination(visibility))
 	if err != nil {
-		return nil, err
+		return nil, "", err
 	}
-	return res, nil
+	return res, visibility, nil
 }
 
 func (t *TeobotBinding) ReplyAndPost(ctx context.Context, status *Status) error {
-	res, err := t.GenerateResponse(ctx, status)
+	res, visibility, err := t.GenerateResponse(ctx, status)
 	if err != nil {
 		return err
 	}
 
 	// Post the reply message to Mastodon
-	lastStatus, err := t.postReply(ctx, res, status)
+	lastStatus, err := t.postReply(ctx, res, status, visibility)
 	if err != nil {
 		return err
 	}

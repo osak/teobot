@@ -40,6 +40,7 @@ func TestConvertToMessage(t *testing.T) {
 					Name: "osa_k",
 				},
 				Timestamp: mustParseTime("2026-01-22T23:45:01+09:00"),
+				Channel:   teobot.ChannelTypeMastodon,
 				RawMeta: map[teobot.ChannelType]any{
 					teobot.ChannelTypeMastodon: map[string]string{
 						"status_id": "foo",

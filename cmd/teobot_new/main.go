@@ -4,10 +4,15 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
+	"os/signal"
+	"strings"
+	"sync"
+	"syscall"
 	"time"
 
 	"github.com/google/uuid"
@@ -15,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/osak/teobot/internal/config"
 	"github.com/osak/teobot/internal/db"
+	"github.com/osak/teobot/internal/discord"
 	"github.com/osak/teobot/internal/mastodon"
 	"github.com/osak/teobot/internal/service/chatgpt"
 	"github.com/osak/teobot/internal/service/teobot"
@@ -22,9 +28,10 @@ import (
 )
 
 type app struct {
-	teobot        *teobot.Teobot
-	mastodon      mastodon.Client
-	teobotBinding *mastodon.TeobotBinding
+	env     *config.Env
+	teobot  *teobot.Teobot
+	queries *db.Queries
+	pool    *pgxpool.Pool
 }
 
 func NewApp() (*app, error) {
@@ -51,42 +58,144 @@ func NewApp() (*app, error) {
 		return nil, err
 	}
 
-	m := mastodon.NewClient(env.MastodonBaseURL, env.MastodonClientKey, env.MastodonClientSecret, env.MastodonAccessToken)
-	tb, err := mastodon.NewTeobotBinding(t, m, env.TeokureStoragePath, queries, pool)
-	if err != nil {
-		return nil, err
-	}
-
 	return &app{
-		teobot:        t,
-		mastodon:      m,
-		teobotBinding: tb,
+		env:     env,
+		teobot:  t,
+		queries: queries,
+		pool:    pool,
 	}, nil
 }
 
-func (app *app) runServer() error {
-	ctx := context.Background()
+func (app *app) runMastodon(ctx context.Context) error {
+	env := app.env
+	m := mastodon.NewClient(env.MastodonBaseURL, env.MastodonClientKey, env.MastodonClientSecret, env.MastodonAccessToken)
+	binding, err := mastodon.NewTeobotBinding(app.teobot, m, env.TeokureStoragePath, app.queries, app.pool)
+	if err != nil {
+		return err
+	}
+
 	for {
+		slog.Info("Processing new replies...")
+		if err := binding.Run(ctx); err != nil {
+			slog.Error("Failed to process new replies", "error", err)
+		}
+
+		slog.Info("Done. Waiting for 30 seconds before next check...")
 		select {
 		case <-ctx.Done():
 			return ctx.Err()
-		default:
-			slog.Info("Processing new replies...")
-			if err := app.teobotBinding.Run(ctx); err != nil {
-				slog.Error("Failed to process new replies", "error", err)
-			}
-
-			slog.Info("Done. Waiting for 30 seconds before next check...")
-
-			// Sleep for 30 seconds
-			select {
-			case <-ctx.Done():
-				return ctx.Err()
-			case <-time.After(30 * time.Second):
-				// Continue
-			}
+		case <-time.After(30 * time.Second):
+			// Continue
 		}
 	}
+}
+
+func (app *app) runDiscord(ctx context.Context) error {
+	var publicGuildIDs []string
+	for _, id := range strings.Split(app.env.DiscordPublicGuildIDs, ",") {
+		if id = strings.TrimSpace(id); id != "" {
+			publicGuildIDs = append(publicGuildIDs, id)
+		}
+	}
+	binding, err := discord.NewTeobotBinding(ctx, app.teobot, discord.Config{
+		Token:          app.env.DiscordBotToken,
+		PublicGuildIDs: publicGuildIDs,
+	})
+	if err != nil {
+		return err
+	}
+	return binding.Run(ctx)
+}
+
+// runServer runs the bindings for all configured platforms until SIGINT/SIGTERM.
+// A failure in one platform doesn't stop the others.
+func (app *app) runServer() error {
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	runners := map[string]func(context.Context) error{}
+	if app.env.MastodonAccessToken != "" {
+		runners["mastodon"] = app.runMastodon
+	}
+	if app.env.DiscordBotToken != "" {
+		runners["discord"] = app.runDiscord
+	}
+	if len(runners) == 0 {
+		return errors.New("no platform is configured (set MASTODON_ACCESS_TOKEN and/or DISCORD_BOT_TOKEN)")
+	}
+
+	var wg sync.WaitGroup
+	for name, run := range runners {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slog.Info("Starting binding", "platform", name)
+			if err := run(ctx); err != nil && !errors.Is(err, context.Canceled) {
+				slog.Error("Binding stopped", "platform", name, "error", err)
+			}
+		}()
+	}
+	wg.Wait()
+	return nil
+}
+
+func (app *app) doShowUser(args []string) error {
+	if len(args) != 1 {
+		return fmt.Errorf("usage: show-user <user-ref>")
+	}
+	summary, err := app.teobot.FindUserByRef(context.Background(), args[0])
+	if err != nil {
+		return err
+	}
+	fmt.Println(summary)
+	return nil
+}
+
+func (app *app) doMergeUsers(args []string) error {
+	fs := flag.NewFlagSet("merge-users", flag.ContinueOnError)
+	yes := fs.Bool("yes", false, "Actually merge the users. Without this flag, only shows what will be merged.")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), `usage: merge-users [-yes] <into-user-ref> <from-user-ref>
+
+Merges <from-user-ref> into <into-user-ref>. All accounts and messages of the "from" user are moved
+to the "into" user, and the "from" user is deleted. This cannot be undone.
+
+User reference is one of:
+  <uuid>, id:<uuid>          users.id
+  mastodon:<acct>            Mastodon account (e.g. mastodon:osa_k)
+  discord:<user id>          Discord user ID (e.g. discord:123456789012345678)`)
+		fs.PrintDefaults()
+	}
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() != 2 {
+		fs.Usage()
+		return fmt.Errorf("expected 2 arguments, got %d", fs.NArg())
+	}
+
+	ctx := context.Background()
+	into, err := app.teobot.FindUserByRef(ctx, fs.Arg(0))
+	if err != nil {
+		return err
+	}
+	from, err := app.teobot.FindUserByRef(ctx, fs.Arg(1))
+	if err != nil {
+		return err
+	}
+	fmt.Printf("into: %s\n", into)
+	fmt.Printf("from: %s\n", from)
+	if !*yes {
+		fmt.Println("Dry run. Re-run with -yes to merge.")
+		return nil
+	}
+
+	merged, err := app.teobot.MergeUsers(ctx, into.User.ID, from.User.ID)
+	if err != nil {
+		return err
+	}
+	fmt.Printf("merged: %s\n", merged)
+	return nil
 }
 
 func (app *app) doTalk(args []string) error {
@@ -134,6 +243,10 @@ func main() {
 		err = app.doTalk(subArgs)
 	case "server":
 		err = app.runServer()
+	case "show-user":
+		err = app.doShowUser(subArgs)
+	case "merge-users":
+		err = app.doMergeUsers(subArgs)
 	default:
 		slog.Error(fmt.Sprintf("Unknown command: %q", cmd))
 	}

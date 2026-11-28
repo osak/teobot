@@ -3,16 +3,13 @@ package mastodon
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"log/slog"
 	"os"
 	"path"
-	"strings"
 	"time"
 
 	"github.com/google/uuid"
-	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/osak/teobot/internal/db"
 	"github.com/osak/teobot/internal/metrics"
@@ -103,6 +100,7 @@ func (t *TeobotBinding) convertToMessage(status *Status, user *teobot.User) (*te
 		User:         user,
 		Timestamp:    timestamp,
 		ImageUrls:    imageUrls,
+		Channel:      teobot.ChannelTypeMastodon,
 		RawMeta: map[teobot.ChannelType]any{
 			teobot.ChannelTypeMastodon: map[string]string{
 				"status_id": status.ID,
@@ -112,43 +110,7 @@ func (t *TeobotBinding) convertToMessage(status *Status, user *teobot.User) (*te
 }
 
 func (t *TeobotBinding) resolveUser(ctx context.Context, account *Account) (*teobot.User, error) {
-	tx, err := t.pool.Begin(ctx)
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback(ctx)
-	qtx := t.queries.WithTx(tx)
-	row, err := qtx.GetUserByMastodonAccountId(ctx, account.Acct)
-	if err != nil {
-		if errors.Is(err, pgx.ErrNoRows) {
-			user := teobot.User{
-				ID:   uuid.Must(uuid.NewV7()),
-				Name: account.Acct,
-			}
-			if err := t.teobot.CreateUser(ctx, &user); err != nil {
-				return nil, fmt.Errorf("create user: %w", err)
-			}
-			err := qtx.CreateMastodonUserMapping(ctx, db.CreateMastodonUserMappingParams{
-				MastodonAccountID: account.Acct,
-				UserID:            user.ID,
-			})
-			if err != nil {
-				return nil, fmt.Errorf("create user mapping: %w", err)
-			}
-			return &user, nil
-		}
-
-		return nil, err
-	}
-
-	if err := tx.Commit(ctx); err != nil {
-		return nil, err
-	}
-	user := teobot.User{
-		ID:   row.ID,
-		Name: row.Name,
-	}
-	return &user, nil
+	return t.teobot.ResolveMastodonUser(ctx, account.Acct)
 }
 
 // ReconcileThread reconciles the Mastodon reply tree for a given status ID.
@@ -191,34 +153,7 @@ func (t *TeobotBinding) ReconcileThread(ctx context.Context, statusId string) (u
 
 func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResponse, replyTo *Status) (*Status, error) {
 	// Remove <responseMeta>...</responseMeta> section from the response
-	// NOTE: Current code assumes that this section will only appear in the end of the response.
-	content := response.Message.Text
-	if idx := strings.LastIndex(content, "<responseMeta>"); idx >= 0 {
-		// Extract meta before stripping, so we can emit metrics
-		endIdx := strings.LastIndex(content, "</responseMeta>")
-		if endIdx > idx {
-			metaStr := content[idx+len("<responseMeta>") : endIdx]
-			var meta map[string]any
-			if err := json.Unmarshal([]byte(strings.TrimSpace(metaStr)), &meta); err == nil {
-				if s, ok := meta["seriousness"].(string); ok {
-					switch strings.ToUpper(s) {
-					case "LOW":
-						metrics.RecordCount1("teobot/seriousness/LOW")
-					case "MED":
-						metrics.RecordCount1("teobot/seriousness/MED")
-					case "HIGH":
-						metrics.RecordCount1("teobot/seriousness/HIGH")
-					default:
-						metrics.RecordCount1("teobot/seriousness/UNKNOWN")
-					}
-				}
-			} else {
-				// Non-fatal, but record an error metric
-				metrics.NoticeError(ctx, fmt.Errorf("failed to parse responseMeta: %w", err))
-			}
-		}
-		content = content[:idx]
-	}
+	content := response.PostableText(ctx)
 
 	// Sanitize response message to avoid accidentally mention random people
 	sanitized := utext.ReplaceAll(utext.New(content), "@", "@ ")

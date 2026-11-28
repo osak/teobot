@@ -38,9 +38,7 @@ func New(ctx context.Context, chatGpt *chatgpt.ChatGpt, queries *db.Queries, poo
 	}, nil
 }
 
-func (t *Teobot) CreateUser(ctx context.Context, user *User) error {
-	return t.queries.CreateUser(ctx, db.CreateUserParams{
-		ID:   user.ID,
-		Name: user.Name,
-	})
+// BotUser returns the DB entity that represents the bot itself.
+func (t *Teobot) BotUser() *User {
+	return t.user
 }

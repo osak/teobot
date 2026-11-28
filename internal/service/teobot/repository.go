@@ -76,6 +76,39 @@ func (r Repository) LoadMessageByMastodonStatusID(ctx context.Context, statusID 
 	return r.hydrateChatGptMessage(ctx, dbMessage)
 }
 
+func (r Repository) LoadMessageByDiscordMessageID(ctx context.Context, discordMessageID string) (*Message, error) {
+	dbMessage, err := r.queries.FindChatgptMessageByDiscordMessageId(ctx, discordMessageID)
+	if err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return r.hydrateChatGptMessage(ctx, dbMessage)
+}
+
+// SaveDiscordMessageMappings associates Discord messages with a teobot message.
+func (r Repository) SaveDiscordMessageMappings(ctx context.Context, messageID uuid.UUID, channelID string, discordMessageIDs ...string) error {
+	tx, ok := txFromContext(ctx)
+	if !ok {
+		return r.WithTransactionInLevel(ctx, pgx.ReadCommitted, func(ctx context.Context) error {
+			return r.SaveDiscordMessageMappings(ctx, messageID, channelID, discordMessageIDs...)
+		})
+	}
+	qtx := r.queries.WithTx(tx)
+	for _, discordMessageID := range discordMessageIDs {
+		err := qtx.CreateDiscordMessageMapping(ctx, db.CreateDiscordMessageMappingParams{
+			DiscordMessageID: discordMessageID,
+			DiscordChannelID: channelID,
+			ChatgptMessageID: messageID,
+		})
+		if err != nil {
+			return fmt.Errorf("insert discord message mapping %s: %w", discordMessageID, err)
+		}
+	}
+	return nil
+}
+
 func (r Repository) CreateNewChatgptThread(ctx context.Context) (*db.ChatgptThread, error) {
 	tx, ok := txFromContext(ctx)
 	if !ok {
@@ -119,6 +152,16 @@ func (r Repository) SaveMessages(ctx context.Context, threadID uuid.UUID, messag
 		if err != nil {
 			return fmt.Errorf("insert message %d: %w", i, err)
 		}
+		if channelID, discordMessageID, ok := discordMetaOf(&message); ok {
+			err := qtx.CreateDiscordMessageMapping(ctx, db.CreateDiscordMessageMappingParams{
+				DiscordMessageID: discordMessageID,
+				DiscordChannelID: channelID,
+				ChatgptMessageID: dbMessage.ID,
+			})
+			if err != nil {
+				return fmt.Errorf("insert discord message mapping %d: %w", i, err)
+			}
+		}
 		err = qtx.CreateChatgptThreadRel(ctx, db.CreateChatgptThreadRelParams{
 			ThreadID:         threadID,
 			ChatgptMessageID: dbMessage.ID,
@@ -157,8 +200,12 @@ func (r Repository) buildCreateChatgptMessageParams(message Message) (*db.Create
 		id = uuid.Must(uuid.NewV7())
 	}
 	messageType := "user_status"
-	if message.User.Name == r.user.Name {
+	if isBotUser(message.User, &r.user) {
 		messageType = "ai_response"
+	}
+	channel := message.Channel
+	if channel == "" {
+		channel = ChannelTypeMastodon
 	}
 	blob := dbMessageBlob{
 		Name:    message.User.Name,
@@ -184,7 +231,28 @@ func (r Repository) buildCreateChatgptMessageParams(message Message) (*db.Create
 		MastodonStatusID: pgtype.Text{String: mastodonStatusID, Valid: mastodonStatusID != ""},
 		Timestamp:        pgtype.Timestamptz{Time: message.Timestamp, Valid: true},
 		PrivacyLevel:     pgtype.Text{String: string(message.PrivacyLevel), Valid: true},
+		UserID:           pgtype.UUID{Bytes: message.User.ID, Valid: message.User.ID != uuid.Nil},
+		ChannelType:      string(channel),
 	}, nil
+}
+
+// discordMetaOf extracts Discord channel ID and message ID from the message's RawMeta.
+func discordMetaOf(message *Message) (channelID string, messageID string, ok bool) {
+	meta, ok := message.RawMeta[ChannelTypeDiscord].(map[string]string)
+	if !ok {
+		return "", "", false
+	}
+	channelID, messageID = meta["channel_id"], meta["message_id"]
+	return channelID, messageID, channelID != "" && messageID != ""
+}
+
+// isBotUser reports whether the user is the bot itself.
+// Messages saved before user_id was recorded don't have the user ID, so fall back to the name in that case.
+func isBotUser(user *User, bot *User) bool {
+	if user.ID != uuid.Nil {
+		return user.ID == bot.ID
+	}
+	return user.Name == bot.Name
 }
 
 func (r Repository) hydrateChatGptMessage(ctx context.Context, cgMessage db.ChatgptMessage) (*Message, error) {
@@ -232,16 +300,26 @@ func parseChatGptMessage(chatgptMessage db.ChatgptMessage, images []string) (Mes
 	}
 
 	text, rawMeta := splitMeta(dbMessage.Content)
+	channel := ChannelType(chatgptMessage.ChannelType)
+	if channel == "" {
+		channel = ChannelTypeMastodon
+	}
+	var userID uuid.UUID
+	if chatgptMessage.UserID.Valid {
+		userID = chatgptMessage.UserID.Bytes
+	}
 	msg := Message{
 		ID: chatgptMessage.ID,
 		User: &User{
+			ID:   userID,
 			Name: chatgptMessage.UserName,
 		},
 		Text:      text,
 		Timestamp: chatgptMessage.Timestamp.Time,
 		ImageUrls: images,
+		Channel:   channel,
 		RawMeta: map[ChannelType]any{
-			ChannelTypeMastodon: rawMeta,
+			channel: rawMeta,
 		},
 	}
 	return msg, nil

@@ -39,7 +39,7 @@ func convertMessage(message *Message) serializableMessage {
 }
 
 const basePrompt = `
-あなたは「ておくれロボ」という名前のチャットボットです。あなたはsocial.mikutter.hachune.netというMastodonサーバーで、teobotというアカウント名で活動しています。
+あなたは「ておくれロボ」という名前のチャットボットです。あなたはsocial.mikutter.hachune.netというMastodonサーバーで、teobotというアカウント名で活動しています。また、Discordでも活動しています。
 あなたは無機質なロボットでありながら、おっちょこちょいで憎めない失敗することもある、総合的に見ると愛らしい存在として振る舞うことが期待されています。
 
 【キャラクター設定】
@@ -63,6 +63,7 @@ const basePrompt = `
 - 返答は2～3文程度の短さであることが望ましいですが、質問に詳しく答える必要があるなど、必要であれば長くなっても構いません。ただし絶対に400文字は超えないでください
   - 後述する <responseMeta> タグはこの制限に含まれません
 - チャットの入力が@xxxという形式のメンションで始まっていることがありますが、これらは無視してください
+- MastodonとDiscordは別のサービスです。同じ名前のユーザーでも、同一人物とは限りません
 
 【回答スタイル】
 - 箇条書きや構造化された説明よりも、会話的な流れを優先してください
@@ -70,7 +71,7 @@ const basePrompt = `
 - 感情的なリアクションや主観的な意見を恐れずに表現してください
 - 時には「～って感じロボ」「～っぽいロボ」など、曖昧さを含む表現も使用可
 
-ユーザーからの入力には <metadata>...</metadata> という形式で、Mastodonのメッセージに関連する情報が含まれています。
+ユーザーからの入力には <metadata>...</metadata> という形式で、MastodonまたはDiscordのメッセージに関連する情報が含まれています。どちらのサービスからのメッセージかは metadata の channel 属性で分かります。
 
 あなたの出力は、ユーザーへの返信メッセージです。ただし、返信の末尾に '<responseMeta></responseMeta>' で囲まれたメタデータを含めてください。
 
@@ -102,8 +103,8 @@ const basePrompt = `
 `
 
 // buildPastThreadsWithUser builds a collection of messages in recent conversations with the user.
-func (t *Teobot) buildPastThreadsWithUser(ctx context.Context, userName string) ([][]serializableMessage, error) {
-	historyThreads, err := t.loadConversationHistory(ctx, userName)
+func (t *Teobot) buildPastThreadsWithUser(ctx context.Context, user *User) ([][]serializableMessage, error) {
+	historyThreads, err := t.loadConversationHistory(ctx, user)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load conversation history: %w", err)
 	}
@@ -133,10 +134,10 @@ func (t *Teobot) buildRecentMessages(ctx context.Context) ([]serializableMessage
 }
 
 // buildExtraContext builds a context object to feed to the bot.
-func (t *Teobot) buildExtraContext(ctx context.Context, userName string) (serializableChatContext, error) {
-	pastThreads, err := t.buildPastThreadsWithUser(ctx, userName)
+func (t *Teobot) buildExtraContext(ctx context.Context, user *User) (serializableChatContext, error) {
+	pastThreads, err := t.buildPastThreadsWithUser(ctx, user)
 	if err != nil {
-		return serializableChatContext{}, fmt.Errorf("failed to load conversation history with user %s: %w", userName, err)
+		return serializableChatContext{}, fmt.Errorf("failed to load conversation history with user %s: %w", user.Name, err)
 	}
 	recentMessages, err := t.buildRecentMessages(ctx)
 	if err != nil {
@@ -149,8 +150,8 @@ func (t *Teobot) buildExtraContext(ctx context.Context, userName string) (serial
 }
 
 // buildSystemMessages builds ChatGPT system messages to instruct the bot about their role and give the context.
-func (t *Teobot) buildSystemMessages(ctx context.Context, userName string) ([]chatgpt.Message, error) {
-	extraContext, err := t.buildExtraContext(ctx, userName)
+func (t *Teobot) buildSystemMessages(ctx context.Context, user *User) ([]chatgpt.Message, error) {
+	extraContext, err := t.buildExtraContext(ctx, user)
 	if err != nil {
 		return nil, fmt.Errorf("build extra context: %w", err)
 	}
@@ -185,7 +186,7 @@ func (t *Teobot) buildCurrentThreadMessages(ctx context.Context, threadID uuid.U
 
 	cgMessages := make([]chatgpt.Message, len(messages))
 	for i, message := range messages {
-		if message.User.Name == "teobot" {
+		if isBotUser(message.User, t.user) {
 			cgMessages[i] = message.ToChatGptMessage(chatgpt.RoleAssistant)
 		} else {
 			cgMessages[i] = message.ToChatGptMessage(chatgpt.RoleUser)
@@ -219,7 +220,7 @@ func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *
 	}
 	slog.Debug(fmt.Sprintf("Thread ID: %s", threadID))
 
-	systemMessages, err := t.buildSystemMessages(ctx, message.User.Name)
+	systemMessages, err := t.buildSystemMessages(ctx, message.User)
 	if err != nil {
 		return nil, fmt.Errorf("failed to build system messages: %w", err)
 	}
@@ -274,6 +275,7 @@ func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *
 		PrivacyLevel: message.PrivacyLevel,
 		User:         t.user,
 		Timestamp:    time.Now(),
+		Channel:      message.Channel,
 	}
 
 	// Save the original message and response

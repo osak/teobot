@@ -13,6 +13,7 @@ type PrivacyLevel string
 
 const (
 	ChannelTypeMastodon ChannelType = "mastodon"
+	ChannelTypeDiscord  ChannelType = "discord"
 )
 const (
 	PrivacyLevelPublic  PrivacyLevel = "public"
@@ -44,7 +45,9 @@ type Message struct {
 	PrivacyLevel PrivacyLevel
 	User         *User
 	Timestamp    time.Time
-	RawMeta      map[ChannelType]any
+	// Channel is the platform where the message was posted. Empty value is treated as ChannelTypeMastodon.
+	Channel ChannelType
+	RawMeta map[ChannelType]any
 }
 
 func (m *Message) Equal(other *Message) bool {
@@ -53,6 +56,7 @@ func (m *Message) Equal(other *Message) bool {
 		m.PrivacyLevel == other.PrivacyLevel &&
 		m.User.Equal(other.User) &&
 		m.Timestamp == other.Timestamp &&
+		m.Channel == other.Channel &&
 		maps.Equal(m.RawMeta, other.RawMeta)
 }
 

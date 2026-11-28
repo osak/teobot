@@ -33,13 +33,23 @@ func splitMeta(content string) (string, string) {
 	return content, ""
 }
 
-func (t *Teobot) loadConversationHistory(ctx context.Context, userName string) ([]*Thread, error) {
-	threadIds, err := t.queries.GetRecentThreadIdsByUserName(ctx, db.GetRecentThreadIdsByUserNameParams{
-		UserName: userName,
-		Limit:    50,
-	})
+func (t *Teobot) loadConversationHistory(ctx context.Context, user *User) ([]*Thread, error) {
+	var threadIds []uuid.UUID
+	var err error
+	if user.ID != uuid.Nil {
+		// Look up by user ID so that history is shared among all accounts merged into the same user.
+		threadIds, err = t.queries.GetRecentThreadIdsByUserId(ctx, db.GetRecentThreadIdsByUserIdParams{
+			UserID: pgtype.UUID{Bytes: user.ID, Valid: true},
+			Limit:  50,
+		})
+	} else {
+		threadIds, err = t.queries.GetRecentThreadIdsByUserName(ctx, db.GetRecentThreadIdsByUserNameParams{
+			UserName: user.Name,
+			Limit:    50,
+		})
+	}
 	if err != nil {
-		return nil, fmt.Errorf("failed to fetch recent thread ids for user `%s`: %v", userName, err)
+		return nil, fmt.Errorf("failed to fetch recent thread ids for user `%s` (%s): %v", user.Name, user.ID, err)
 	}
 
 	threads := make([]*Thread, 0, len(threadIds))
@@ -151,6 +161,35 @@ func (t *Teobot) ForkThread(ctx context.Context, messageID uuid.UUID) (uuid.UUID
 // Returns the parsed Message object, or nil if not found.
 func (t *Teobot) FindMessageByMastodonStatusID(ctx context.Context, statusID string) (*Message, error) {
 	return t.repository.LoadMessageByMastodonStatusID(ctx, statusID)
+}
+
+// FindMessageByDiscordMessageID searches DB for the message entry corresponding to the given Discord message ID.
+// Returns the parsed Message object, or nil if not found.
+func (t *Teobot) FindMessageByDiscordMessageID(ctx context.Context, discordMessageID string) (*Message, error) {
+	return t.repository.LoadMessageByDiscordMessageID(ctx, discordMessageID)
+}
+
+// RecordDiscordMessageIDs records the Discord messages in which the teobot message has been posted.
+func (t *Teobot) RecordDiscordMessageIDs(ctx context.Context, messageID uuid.UUID, channelID string, discordMessageIDs ...string) error {
+	return t.repository.SaveDiscordMessageMappings(ctx, messageID, channelID, discordMessageIDs...)
+}
+
+// ExtendThread stores given messages as a continuation of the existing message specified by anchorMessageID.
+// If there's an ongoing thread ending with the anchor message, the messages are appended to it; otherwise a new thread
+// is forked at the anchor message.
+// Returns the ID of the thread the messages were saved to.
+func (t *Teobot) ExtendThread(ctx context.Context, anchorMessageID uuid.UUID, messages []Message) (uuid.UUID, error) {
+	threadID, err := t.FindOngoingThreadIDByMessageID(ctx, anchorMessageID)
+	if errors.Is(err, ErrNoThread) {
+		threadID, err = t.ForkThread(ctx, anchorMessageID)
+	}
+	if err != nil {
+		return uuid.Nil, fmt.Errorf("find thread to extend (messageID=%s): %w", anchorMessageID, err)
+	}
+	if err := t.repository.SaveMessages(ctx, threadID, messages...); err != nil {
+		return uuid.Nil, fmt.Errorf("save messages: %w", err)
+	}
+	return threadID, nil
 }
 
 // FindOngoingThreadIDByMessageID finds the id of ongoing thread that has ended with the given message.

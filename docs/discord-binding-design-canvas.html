@@ -1,0 +1,1893 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discord 連携 設計書 — キャンバス版</title>
+<style>
+:root {
+  --ui-bg: #ffffff;
+  --ui-bg-hover: #f5f5f5;
+  --ui-border: #e6e6e6;
+  --ui-text: #1e1e1e;
+  --ui-muted: #8c8c8c;
+  --toolbar: #2c2c2c;
+  --toolbar-text: #ffffff;
+  --toolbar-hover: #3d3d3d;
+  --canvas: #e5e5e5;
+  --canvas-dot: rgba(0, 0, 0, .12);
+  --accent: #0d99ff;
+  --accent-soft: #e5f4ff;
+  --purple: #9747ff;
+  --label: #8c8c8c;
+  --font: -apple-system, BlinkMacSystemFont, "Segoe UI", "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", Meiryo, sans-serif;
+  --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --ui-bg: #2c2c2c;
+    --ui-bg-hover: #383838;
+    --ui-border: #444444;
+    --ui-text: #f0f0f0;
+    --ui-muted: #a0a0a0;
+    --toolbar: #1f1f1f;
+    --toolbar-hover: #383838;
+    --canvas: #1e1e1e;
+    --canvas-dot: rgba(255, 255, 255, .10);
+    --accent-soft: #0d2b44;
+    --label: #a0a0a0;
+  }
+}
+
+* { box-sizing: border-box; }
+html, body { margin: 0; height: 100%; overflow: hidden; }
+body {
+  font-family: var(--font);
+  font-size: 12px;
+  color: var(--ui-text);
+  background: var(--canvas);
+  display: grid;
+  grid-template-rows: 48px 1fr;
+  grid-template-columns: 240px 1fr 260px;
+  grid-template-areas: "top top top" "left canvas right";
+  -webkit-font-smoothing: antialiased;
+}
+button { font: inherit; color: inherit; }
+
+/* ---------- toolbar ---------- */
+.toolbar {
+  grid-area: top;
+  background: var(--toolbar);
+  color: var(--toolbar-text);
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 0 8px;
+  z-index: 10;
+}
+.tb-group { display: flex; align-items: center; gap: 2px; }
+.tb-btn {
+  height: 32px;
+  min-width: 32px;
+  padding: 0 8px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--toolbar-text);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.tb-btn:hover { background: var(--toolbar-hover); }
+.tb-btn[aria-pressed="true"] { background: var(--accent); }
+.tb-btn svg { width: 18px; height: 18px; }
+.tb-logo { width: 40px; }
+.tb-title {
+  flex: 1;
+  text-align: center;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  font-size: 13px;
+}
+.tb-title .crumb { color: #a0a0a0; }
+.tb-title .chip {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(13, 153, 255, .25);
+  color: #8fd0ff;
+  font-size: 11px;
+}
+.tb-present { background: var(--accent); }
+.tb-present:hover { background: #0b85de; }
+.tb-zoom { min-width: 56px; font-variant-numeric: tabular-nums; }
+.tb-sep { width: 1px; height: 20px; background: #444; margin: 0 6px; }
+
+/* ---------- side panels ---------- */
+.panel {
+  background: var(--ui-bg);
+  border-color: var(--ui-border);
+  border-style: solid;
+  border-width: 0;
+  overflow-y: auto;
+  z-index: 5;
+}
+.panel-left { grid-area: left; border-right-width: 1px; }
+.panel-right { grid-area: right; border-left-width: 1px; }
+.panel-section { padding: 12px 0; border-bottom: 1px solid var(--ui-border); }
+.panel-section:last-child { border-bottom: 0; }
+.panel-heading {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 0 16px 8px;
+  font-weight: 600;
+  font-size: 11px;
+}
+.panel-heading .muted { font-weight: 400; color: var(--ui-muted); }
+.page-item, .layer-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 16px;
+  border: 0;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.page-item { font-weight: 600; }
+.page-item svg, .layer-item svg { width: 12px; height: 12px; flex: none; color: var(--ui-muted); }
+.layer-item:hover { background: var(--ui-bg-hover); }
+.layer-item[aria-current="true"] { background: var(--accent-soft); }
+.layer-item[aria-current="true"] svg { color: var(--accent); }
+.layer-item .layer-kind { margin-left: auto; color: var(--ui-muted); font-size: 10px; }
+
+.tabs { display: flex; gap: 4px; padding: 8px 12px; border-bottom: 1px solid var(--ui-border); }
+.tab {
+  border: 0;
+  background: transparent;
+  padding: 6px 8px;
+  border-radius: 6px;
+  font-weight: 600;
+  color: var(--ui-muted);
+  cursor: pointer;
+}
+.tab[aria-selected="true"] { color: var(--ui-text); background: var(--ui-bg-hover); }
+.props { padding: 0 16px; }
+.prop-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.prop {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  height: 28px;
+  padding: 0 8px;
+  border-radius: 6px;
+  background: var(--ui-bg-hover);
+  font-variant-numeric: tabular-nums;
+}
+.prop span:first-child { color: var(--ui-muted); width: 12px; }
+.prop-name { font-size: 13px; font-weight: 600; margin: 0 0 4px; }
+.prop-kind { color: var(--ui-muted); margin: 0; }
+.prop-text { line-height: 1.6; margin: 0; }
+.file-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 4px; }
+.file-list code {
+  display: block;
+  padding: 4px 8px;
+  border-radius: 4px;
+  background: var(--ui-bg-hover);
+  font-family: var(--mono);
+  font-size: 11px;
+  word-break: break-all;
+}
+.shortcut-list { margin: 0; padding: 0; list-style: none; display: grid; gap: 6px; }
+.shortcut-list li { display: flex; justify-content: space-between; gap: 8px; }
+kbd {
+  font-family: var(--font);
+  font-size: 10px;
+  padding: 1px 5px;
+  border: 1px solid var(--ui-border);
+  border-bottom-width: 2px;
+  border-radius: 4px;
+  color: var(--ui-muted);
+  white-space: nowrap;
+}
+.panel-btn {
+  width: 100%;
+  height: 32px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--accent);
+  color: #fff;
+  font-weight: 600;
+  cursor: pointer;
+}
+.panel-btn:hover { background: #0b85de; }
+.flow-start {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px;
+  border-radius: 6px;
+  background: var(--ui-bg-hover);
+  margin-bottom: 8px;
+}
+.flow-start svg { color: var(--accent); width: 14px; height: 14px; }
+
+/* ---------- canvas ---------- */
+.canvas {
+  grid-area: canvas;
+  position: relative;
+  overflow: hidden;
+  background-color: var(--canvas);
+  background-image: radial-gradient(var(--canvas-dot) 1px, transparent 1px);
+  cursor: default;
+  touch-action: none;
+}
+.canvas.no-grid { background-image: none; }
+.canvas.grab, .canvas.grab * { cursor: grab !important; }
+.canvas.grabbing, .canvas.grabbing * { cursor: grabbing !important; user-select: none !important; }
+.world {
+  position: absolute;
+  left: 0;
+  top: 0;
+  transform-origin: 0 0;
+  --inv: 1;
+  --z: 1;
+}
+.world.animate { transition: transform .45s cubic-bezier(.2, .8, .2, 1); }
+
+.flow { position: absolute; left: 0; top: 0; overflow: visible; pointer-events: none; display: none; }
+.mode-prototype .flow { display: block; }
+.flow path { fill: none; stroke: var(--accent); stroke-width: 4; }
+.flow circle { fill: var(--accent); }
+
+/* ---------- frames ---------- */
+.frame {
+  position: absolute;
+  background: #ffffff;
+  color: #1e1e1e;
+  box-shadow: 0 1px 3px rgba(0, 0, 0, .10);
+  transition: opacity .3s;
+}
+.frame-label {
+  position: absolute;
+  left: 0;
+  bottom: 100%;
+  transform: scale(var(--inv));
+  transform-origin: 0 100%;
+  padding-bottom: 4px;
+  color: var(--label);
+  font-size: 12px;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  /* The label is counter-scaled, so 100% * z equals the frame's on-screen width. */
+  max-width: calc(100% * var(--z));
+  cursor: default;
+  user-select: none;
+}
+.frame:hover:not(.selected) { outline: calc(1px * var(--inv)) solid var(--accent); }
+.frame.selected { outline: calc(2px * var(--inv)) solid var(--accent); }
+.frame.selected .frame-label { color: var(--accent); }
+.handle {
+  display: none;
+  position: absolute;
+  width: calc(8px * var(--inv));
+  height: calc(8px * var(--inv));
+  background: #fff;
+  border: calc(1px * var(--inv)) solid var(--accent);
+  transform: translate(-50%, -50%);
+}
+.frame.selected .handle { display: block; }
+.handle.tl { left: 0; top: 0; }
+.handle.tr { left: 100%; top: 0; }
+.handle.bl { left: 0; top: 100%; }
+.handle.br { left: 100%; top: 100%; }
+.size-badge {
+  display: none;
+  position: absolute;
+  left: 50%;
+  top: 100%;
+  transform: translate(-50%, 0) scale(var(--inv));
+  transform-origin: 50% 0;
+  margin-top: 6px;
+  padding: 2px 6px;
+  border-radius: 4px;
+  background: var(--accent);
+  color: #fff;
+  font-size: 11px;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.frame.selected .size-badge { display: block; }
+
+/* ---------- frame content (always light, like design content) ---------- */
+.fb { padding: 48px; font-size: 14px; line-height: 1.75; }
+.fb h2 { font-size: 28px; line-height: 1.3; margin: 0 0 8px; letter-spacing: -.01em; }
+.fb h3 { font-size: 16px; line-height: 1.4; margin: 0 0 8px; }
+.fb p { margin: 0 0 12px; }
+.fb p:last-child { margin-bottom: 0; }
+.fb ul, .fb ol { margin: 0 0 12px; padding-left: 1.4em; }
+.fb li { margin: 2px 0; }
+.fb code {
+  font-family: var(--mono);
+  font-size: .88em;
+  padding: 1px 5px;
+  border-radius: 4px;
+  background: #f2f2f2;
+}
+.fb a { color: #0b7fd6; }
+.eyebrow {
+  margin: 0 0 12px;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .12em;
+  color: var(--purple);
+  text-transform: uppercase;
+}
+.frame-intro { color: #5c5c5c; margin-bottom: 28px !important; }
+.divider { height: 1px; background: #ececec; margin: 28px 0; }
+
+.cover { padding: 56px; }
+.cover-mark {
+  width: 56px;
+  height: 56px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #9747ff, #0d99ff);
+  display: grid;
+  place-items: center;
+  margin-bottom: 32px;
+}
+.cover-mark svg { width: 32px; height: 32px; color: #fff; }
+.cover h1 { font-size: 36px; line-height: 1.3; margin: 0 0 16px; letter-spacing: -.02em; }
+.cover .lede { font-size: 16px; color: #4d4d4d; margin-bottom: 32px; }
+.meta { display: grid; grid-template-columns: auto 1fr; gap: 8px 24px; margin: 0; }
+.meta dt { color: #8c8c8c; }
+.meta dd { margin: 0; font-weight: 600; }
+
+.pill {
+  display: inline-block;
+  padding: 1px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 700;
+  line-height: 1.7;
+  vertical-align: 1px;
+  white-space: nowrap;
+}
+.pill-blue { background: #e5f4ff; color: #0b6fbd; }
+.pill-purple { background: #f1e8ff; color: #7a2ee0; }
+.pill-green { background: #e3f6ea; color: #0c7c40; }
+.pill-orange { background: #fff1dc; color: #b45f00; }
+.pill-red { background: #ffe7e2; color: #c22e12; }
+.pill-gray { background: #f0f0f0; color: #5c5c5c; }
+
+.card {
+  border: 1px solid #e6e6e6;
+  border-radius: 12px;
+  padding: 20px;
+  background: #fff;
+}
+.card-soft { background: #fafafa; }
+.stack { display: grid; gap: 12px; }
+.grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 16px; }
+.grid-3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 16px; }
+
+.summary-item { display: grid; grid-template-columns: 36px 1fr; gap: 16px; align-items: start; }
+.summary-item p { margin: 0; }
+.num {
+  width: 32px;
+  height: 32px;
+  border-radius: 8px;
+  display: grid;
+  place-items: center;
+  font-weight: 700;
+  font-size: 13px;
+  font-variant-numeric: tabular-nums;
+  background: #f1e8ff;
+  color: #7a2ee0;
+}
+
+.problem { border-left: 4px solid #f24822; border-radius: 4px 12px 12px 4px; }
+.problem h3 { color: #c22e12; }
+
+.chip-list { list-style: none; padding: 0 !important; margin: 0; display: grid; gap: 8px; }
+.chip-list li {
+  margin: 0;
+  padding: 10px 14px;
+  border-radius: 8px;
+  background: #f5f5f5;
+}
+.chip-list.goal li { background: #e3f6ea; }
+
+.decision-card { display: flex; flex-direction: column; gap: 12px; }
+.decision-head { display: flex; gap: 12px; align-items: flex-start; }
+.decision-head h3 { margin: 4px 0 0; }
+.block-label {
+  display: block;
+  font-size: 11px;
+  font-weight: 700;
+  letter-spacing: .06em;
+  margin-bottom: 2px;
+}
+.block-decision { padding: 12px 14px; border-radius: 8px; background: #f1e8ff; }
+.block-decision .block-label { color: #7a2ee0; }
+.block-reason { padding: 0 2px; color: #3d3d3d; }
+.block-reason .block-label { color: #8c8c8c; }
+.block-decision p, .block-reason p { margin: 0; font-size: 13px; line-height: 1.7; }
+.decision-card details {
+  border-top: 1px dashed #e0e0e0;
+  padding-top: 10px;
+  font-size: 13px;
+  color: #5c5c5c;
+}
+.decision-card summary { cursor: pointer; font-weight: 600; color: #8c8c8c; }
+.decision-card details p { margin: 8px 0 0; }
+.see-also { font-size: 12px; color: #0b7fd6; margin-top: auto !important; }
+
+.diagram { width: 100%; height: auto; display: block; }
+.diagram text { font-family: var(--font); fill: #1e1e1e; }
+.diagram .small { font-size: 12px; fill: #5c5c5c; }
+.diagram .edge { fill: none; stroke: #8c8c8c; stroke-width: 1.5; }
+.diagram .edge-label { font-size: 12px; fill: #5c5c5c; }
+.legend { display: flex; gap: 16px; flex-wrap: wrap; margin-top: 16px; font-size: 12px; color: #5c5c5c; }
+.legend span { display: inline-flex; align-items: center; gap: 6px; }
+.legend i { width: 12px; height: 12px; border-radius: 3px; border: 2px solid; display: inline-block; }
+
+.code {
+  margin: 0;
+  padding: 16px 18px;
+  border-radius: 10px;
+  background: #1e1e1e;
+  color: #e6e6e6;
+  font-family: var(--mono);
+  font-size: 12.5px;
+  line-height: 1.7;
+  white-space: pre;
+  overflow-x: auto;
+}
+.code .c { color: #8c8c8c; }
+.code-title { font-size: 12px; font-weight: 700; color: #8c8c8c; margin: 0 0 6px !important; }
+
+table.tbl { width: 100%; border-collapse: collapse; font-size: 13px; }
+.tbl th, .tbl td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #ececec; vertical-align: top; }
+.tbl thead th { font-size: 11px; color: #8c8c8c; font-weight: 700; letter-spacing: .04em; border-bottom-color: #d9d9d9; }
+.tbl tbody th { font-weight: 600; }
+
+.steps { counter-reset: step; list-style: none; padding: 0 !important; display: grid; gap: 12px; }
+.steps li { counter-increment: step; display: grid; grid-template-columns: 32px 1fr; gap: 12px; margin: 0; }
+.steps li::before {
+  content: counter(step);
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: #e5f4ff;
+  color: #0b6fbd;
+  font-weight: 700;
+  display: grid;
+  place-items: center;
+  font-size: 12px;
+}
+
+.callout { border-radius: 10px; padding: 14px 16px; font-size: 13px; }
+.callout strong { display: block; margin-bottom: 2px; }
+.callout-warn { background: #fff1dc; color: #6b3a00; }
+.callout-info { background: #e5f4ff; color: #0b4a7d; }
+
+.checks { list-style: none; padding: 0 !important; display: grid; gap: 10px; }
+.checks li { display: grid; grid-template-columns: 22px 1fr; gap: 10px; margin: 0; }
+.checks .box {
+  width: 20px;
+  height: 20px;
+  border-radius: 5px;
+  border: 2px solid #c4c4c4;
+  display: grid;
+  place-items: center;
+  margin-top: 2px;
+}
+.checks .done .box { background: #14ae5c; border-color: #14ae5c; }
+.checks .done .box::after { content: ""; width: 6px; height: 10px; border: solid #fff; border-width: 0 2px 2px 0; transform: rotate(45deg) translate(-1px, -1px); }
+
+.stickies { display: grid; grid-template-columns: repeat(3, 1fr); gap: 24px; }
+.sticky {
+  padding: 20px 20px 24px;
+  min-height: 200px;
+  font-size: 14px;
+  line-height: 1.65;
+  box-shadow: 0 2px 6px rgba(0, 0, 0, .12);
+  border-radius: 2px;
+}
+.sticky h3 { font-size: 15px; margin-bottom: 8px; }
+.sticky p { font-size: 13px; }
+.sticky:nth-child(3n+1) { transform: rotate(-1.2deg); }
+.sticky:nth-child(3n+2) { transform: rotate(.8deg); }
+.sticky:nth-child(3n) { transform: rotate(-.4deg); }
+.sticky-orange { background: #ffd8a8; }
+.sticky-yellow { background: #fff3a8; }
+.sticky-blue { background: #c7e6ff; }
+.sticky .who { display: block; margin-top: 12px; font-size: 11px; font-weight: 700; color: rgba(0, 0, 0, .45); }
+
+/* ---------- presentation ---------- */
+.present-hud {
+  display: none;
+  position: fixed;
+  left: 50%;
+  bottom: 24px;
+  transform: translateX(-50%);
+  z-index: 20;
+  align-items: center;
+  gap: 4px;
+  padding: 6px;
+  border-radius: 10px;
+  background: rgba(30, 30, 30, .92);
+  color: #fff;
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .3);
+}
+.present-hud .tb-btn { color: #fff; }
+.present-hud .hud-name { padding: 0 12px; min-width: 220px; text-align: center; font-variant-numeric: tabular-nums; }
+body.presenting { grid-template-rows: 0 1fr; grid-template-columns: 0 1fr 0; }
+body.presenting .toolbar, body.presenting .panel { display: none; }
+body.presenting .canvas { background-color: #111; background-image: none; }
+body.presenting .frame:not(.current) { opacity: .12; }
+body.presenting .frame-label, body.presenting .handle, body.presenting .size-badge { display: none !important; }
+body.presenting .frame { outline: none !important; }
+body.presenting .present-hud { display: flex; }
+body.presenting .flow { display: none; }
+
+.toast {
+  position: absolute;
+  left: 50%;
+  bottom: 20px;
+  transform: translateX(-50%);
+  padding: 8px 14px;
+  border-radius: 8px;
+  background: rgba(30, 30, 30, .9);
+  color: #fff;
+  white-space: nowrap;
+  pointer-events: none;
+  transition: opacity .6s;
+}
+.toast.hide { opacity: 0; }
+.toast kbd { color: #ccc; border-color: #666; }
+
+@media (max-width: 1100px) {
+  body { grid-template-columns: 220px 1fr 0; }
+  .panel-right { display: none; }
+}
+@media (max-width: 720px) {
+  body { grid-template-columns: 0 1fr 0; }
+  .panel-left { display: none; }
+  .tb-title .crumb, .tb-title .chip { display: none; }
+}
+</style>
+</head>
+
+<body class="mode-design">
+
+<!-- ================= TOOLBAR ================= -->
+<header class="toolbar">
+  <div class="tb-group">
+    <button class="tb-btn tb-logo" type="button" title="teobot" aria-label="teobot">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 12h.01M15 12h.01M9.5 15.5h5"/></svg>
+    </button>
+    <span class="tb-sep"></span>
+    <button class="tb-btn" type="button" id="tool-move" aria-pressed="true" title="移動 (V)" aria-label="移動ツール">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M5 3l14 8-6.2 1.6L10 19z"/></svg>
+    </button>
+    <button class="tb-btn" type="button" id="tool-hand" aria-pressed="false" title="ハンド (H / Space)" aria-label="ハンドツール">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M8 13V5.5a1.5 1.5 0 013 0V12M11 11.5v-7a1.5 1.5 0 013 0V12M14 11.5V6.5a1.5 1.5 0 013 0V15a6 6 0 01-6 6h-.6a6 6 0 01-4.8-2.4L3.5 15.6a1.6 1.6 0 012.4-2.1L8 15.5"/></svg>
+    </button>
+  </div>
+
+  <div class="tb-title"><span class="crumb">teobot / </span>Discord 連携 設計書<span class="chip">レビュー中</span></div>
+
+  <div class="tb-group">
+    <button class="tb-btn tb-present" type="button" id="btn-present" title="プレゼンテーション">
+      <svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg>
+      <span>プレゼン</span>
+    </button>
+    <span class="tb-sep"></span>
+    <button class="tb-btn" type="button" id="zoom-out" title="縮小 (-)" aria-label="縮小">−</button>
+    <button class="tb-btn tb-zoom" type="button" id="zoom-label" title="全体を表示 (Shift+1)">100%</button>
+    <button class="tb-btn" type="button" id="zoom-in" title="拡大 (+)" aria-label="拡大">+</button>
+  </div>
+</header>
+
+<!-- ================= LEFT PANEL ================= -->
+<nav class="panel panel-left" aria-label="レイヤー">
+  <div class="panel-section">
+    <div class="panel-heading"><span>ページ</span></div>
+    <button class="page-item" type="button">
+      <svg viewBox="0 0 12 12" fill="currentColor"><path d="M2 6.5l2.5 2.5L10 3.5" stroke="currentColor" stroke-width="1.6" fill="none"/></svg>
+      設計書 v1.1
+    </button>
+  </div>
+  <div class="panel-section">
+    <div class="panel-heading"><span>レイヤー</span><span class="muted" id="layer-count"></span></div>
+    <div id="layers"></div>
+  </div>
+</nav>
+
+<!-- ================= CANVAS ================= -->
+<main class="canvas" id="canvas" aria-label="キャンバス">
+<div class="world" id="world">
+<svg class="flow" id="flow" aria-hidden="true"></svg>
+
+<!-- ============ ROW 0 ============ -->
+
+<section class="frame" data-row="0" data-w="640" data-name="表紙" data-kind="表紙"
+  data-summary="ておくれロボを Discord に接続し、プラットフォームごとに独立したユーザーを後から統合できるようにする変更と、文脈のアクセス制御の設計書。"
+  data-files="">
+<div class="fb cover">
+  <div class="cover-mark"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4M9 12h.01M15 12h.01M9.5 15.5h5"/></svg></div>
+  <p class="eyebrow">Design Doc · v1.1</p>
+  <h1>Discord 連携と<br>プラットフォーム横断の<br>ユーザー識別</h1>
+  <p class="lede">ておくれロボを Discord に接続する binding、プラットフォームごとに独立したユーザーを後から統合できるユーザーモデル、およびモデルに渡す文脈のアクセス制御の設計。</p>
+  <dl class="meta">
+    <dt>作成日</dt><dd>2026-11-28</dd>
+    <dt>対象 PR</dt><dd><a href="https://github.com/osak/teobot/pull/19">osak/teobot#19</a></dd>
+    <dt>対象読者</dt><dd>レビュアー / 保守担当</dd>
+    <dt>ステータス</dt><dd><span class="pill pill-blue">レビュー中</span></dd>
+  </dl>
+  <div class="divider"></div>
+  <p>同じ内容を通常の文書形式で読む: <a href="discord-binding-design.html">discord-binding-design.html</a></p>
+</div>
+</section>
+
+<section class="frame" data-row="0" data-w="820" data-name="概要" data-kind="サマリー"
+  data-summary="この変更で決めたことの一覧。各項目の詳細と理由は「設計判断」フレームにある。"
+  data-files="">
+<div class="fb">
+  <p class="eyebrow">Summary</p>
+  <h2>この変更で決めたこと</h2>
+  <p class="frame-intro">Discord のアカウントは Mastodon のアカウントとは別のユーザーとして扱い、同一人物であることが分かった時点で運用者が手動で統合する。</p>
+  <div class="stack">
+    <div class="card summary-item"><span class="num">1</span><p>Discord では、DM、ボットへのメンション、ボットの発言への返信に応答する。</p></div>
+    <div class="card summary-item"><span class="num">2</span><p>プラットフォームのアカウントは、プラットフォーム別の対応表でユーザーに結び付ける。Discord のアカウントには、初めて見た時点で専用のユーザーを作る。</p></div>
+    <div class="card summary-item"><span class="num">3</span><p>「そのユーザーとの過去の会話」は、ユーザー名ではなくユーザー ID で検索する。統合したアカウントどうしは、これで履歴を共有する。</p></div>
+    <div class="card summary-item"><span class="num">4</span><p>統合は、統合元の対応付けとメッセージを統合先へ付け替えてから統合元を削除する。運用者が CLI で明示的に行う。</p></div>
+    <div class="card summary-item"><span class="num">5</span><p>モデルに渡す過去の会話は、応答の投稿先から見た公開範囲で選ぶ。Discord の会話は同じサーバーの外へ、非公開チャンネルの会話はそのチャンネルの外へ持ち出さない。Mastodon の非公開投稿は、そのスレッドの中でしか使わない。</p></div>
+    <div class="card summary-item"><span class="num">6</span><p>Discord の公開範囲は、投稿時点のチャンネルの閲覧権限から判定して記録する。</p></div>
+    <div class="card summary-item"><span class="num">7</span><p>Mastodon の返信は、スレッド内で最も狭い公開範囲で投稿する。</p></div>
+  </div>
+</div>
+</section>
+
+<section class="frame" data-row="0" data-w="760" data-name="背景" data-kind="コンテキスト"
+  data-summary="Discord 追加前のユーザー管理に残っていた 3 つの問題。履歴の検索方法、ユーザー ID の記録、対応付けの保存。"
+  data-files="internal/mastodon/binding.go&#10;internal/service/teobot/history.go">
+<div class="fb">
+  <p class="eyebrow">Context</p>
+  <h2>背景</h2>
+  <p class="frame-intro">ておくれロボは Mastodon のメンション通知を 30 秒ごとに取得して応答する。応答の生成時には、現在のスレッド、話し相手との過去のスレッド、最近の会話をモデルに渡す。最近の会話は公開の投稿に限っていたが、過去のスレッドは公開範囲を区別していなかった。ユーザーのテーブルと Mastodon アカウントとの対応表はあったが、実際の動作には次の問題があった。</p>
+  <div class="stack">
+    <div class="card problem">
+      <h3>過去の会話をユーザー名で検索していた</h3>
+      <p>ユーザー名は 1 つのプラットフォームの中でしか一意にならない。</p>
+    </div>
+    <div class="card problem">
+      <h3>新しいメッセージにユーザー ID を記録していなかった</h3>
+      <p>ユーザー ID は、ユーザーテーブルを導入したときの一括移行でしか埋まっていなかった。</p>
+    </div>
+    <div class="card problem">
+      <h3>初めて見るアカウントの対応付けが破棄されていた</h3>
+      <p>トランザクションのコミット前に処理を抜けていたため、新しいアカウントからメッセージが来るたびに、対応付けのないユーザーが作られていた。</p>
+    </div>
+  </div>
+  <div class="divider"></div>
+  <p>Discord を追加すると、同じ名前のアカウントが別人である可能性も、同じ人が両方を使う可能性もある。ユーザーの同一性を名前に頼らずに扱う必要がある。</p>
+</div>
+</section>
+
+<section class="frame" data-row="0" data-w="760" data-name="目的と範囲" data-kind="スコープ"
+  data-summary="この変更が目指すことと、意図的に範囲外としたこと。"
+  data-files="">
+<div class="fb">
+  <p class="eyebrow">Scope</p>
+  <h2>目的と範囲</h2>
+  <p class="frame-intro">範囲外の項目は、必要になった時点で別の変更として扱う。</p>
+  <div class="grid-2">
+    <div>
+      <h3><span class="pill pill-green">目的</span></h3>
+      <ul class="chip-list goal">
+        <li>Discord 上で、Mastodon と同等の会話（スレッドの継続、過去の会話の参照、話しかけたメッセージの画像の読み取り）を提供する。</li>
+        <li>Discord のユーザーを Mastodon のユーザーと独立に管理しつつ、後から任意のユーザー同士を統合できるようにする。</li>
+        <li>統合したユーザーについては、どちらのプラットフォームで話しても過去の会話を共有する。</li>
+        <li>応答の投稿先で見られない人がいる会話を、モデルの文脈に入れない。</li>
+      </ul>
+    </div>
+    <div>
+      <h3><span class="pill pill-gray">範囲外</span></h3>
+      <ul class="chip-list">
+        <li>アカウントの自動的な同一人物判定と、ユーザー自身による連携操作</li>
+        <li>統合の取り消し</li>
+        <li>スラッシュコマンドなど Discord 固有の操作方法</li>
+        <li>ボットのロールへのメンション（<code>&lt;@&amp;role&gt;</code>）による応答</li>
+        <li>返信機能を使わない DM の連続メッセージを同じスレッドとして扱うこと</li>
+        <li>これまでの不具合で作られた、対応付けのないユーザー行の掃除</li>
+        <li>投稿後に変わったチャンネルの権限や投稿の公開範囲への追従</li>
+        <li>アクセス制御の導入前に生成された応答に、すでに含まれている内容の扱い</li>
+        <li>Discord の過去のメッセージの画像を、スレッドの続きでモデルに渡すこと</li>
+      </ul>
+    </div>
+  </div>
+</div>
+</section>
+
+<!-- ============ ROW 1 ============ -->
+
+<section class="frame" data-row="1" data-w="1000" data-name="全体構成" data-kind="図"
+  data-summary="各プラットフォームの binding が共通のメッセージ形式に変換し、中核がスレッド・履歴・モデル呼び出し・保存とユーザー管理を担う。"
+  data-files="internal/discord/binding.go&#10;internal/mastodon/binding.go&#10;internal/service/teobot/&#10;cmd/teobot_new/main.go">
+<div class="fb">
+  <p class="eyebrow">Architecture</p>
+  <h2>全体構成</h2>
+  <p class="frame-intro">binding は投稿とプラットフォーム上の ID との対応付けを担い、ユーザーの解決と統合は中核が担う。binding はプラットフォーム上のアカウント ID を渡すだけにする。</p>
+  <svg class="diagram" viewBox="0 0 1020 400" role="img" aria-label="Mastodon と Discord の binding がておくれロボ中核に接続し、中核が PostgreSQL と OpenAI を使う構成図。CLI も中核を呼ぶ。">
+    <defs>
+      <marker id="arr" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8c8c8c"/></marker>
+    </defs>
+    <!-- nodes -->
+    <rect x="20" y="40" width="160" height="56" rx="10" fill="#f5f5f5" stroke="#d9d9d9"/>
+    <text x="100" y="73" text-anchor="middle" font-size="15" font-weight="600">Mastodon</text>
+    <rect x="20" y="250" width="160" height="56" rx="10" fill="#f5f5f5" stroke="#d9d9d9"/>
+    <text x="100" y="283" text-anchor="middle" font-size="15" font-weight="600">Discord</text>
+
+    <rect x="330" y="40" width="180" height="56" rx="10" fill="#fff" stroke="#d9d9d9"/>
+    <text x="420" y="73" text-anchor="middle" font-size="14" font-weight="600">Mastodon binding</text>
+    <rect x="330" y="250" width="180" height="56" rx="10" fill="#faf5ff" stroke="#9747ff" stroke-width="2"/>
+    <text x="420" y="283" text-anchor="middle" font-size="14" font-weight="600">Discord binding</text>
+    <rect x="474" y="240" width="40" height="18" rx="9" fill="#9747ff"/>
+    <text x="494" y="253" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NEW</text>
+
+    <rect x="600" y="120" width="190" height="120" rx="12" fill="#fff" stroke="#1e1e1e" stroke-width="1.5"/>
+    <text x="695" y="150" text-anchor="middle" font-size="15" font-weight="700">ておくれロボ中核</text>
+    <text x="695" y="178" text-anchor="middle" class="small">スレッド特定・履歴</text>
+    <text x="695" y="198" text-anchor="middle" class="small">モデル呼び出し・保存</text>
+    <text x="695" y="218" text-anchor="middle" class="small">ユーザー解決・統合</text>
+
+    <rect x="860" y="60" width="140" height="56" rx="10" fill="#f5f5f5" stroke="#d9d9d9"/>
+    <text x="930" y="93" text-anchor="middle" font-size="14" font-weight="600">PostgreSQL</text>
+    <rect x="860" y="230" width="140" height="60" rx="10" fill="#f5f5f5" stroke="#d9d9d9"/>
+    <text x="930" y="256" text-anchor="middle" font-size="14" font-weight="600">OpenAI</text>
+    <text x="930" y="276" text-anchor="middle" class="small">Responses API</text>
+
+    <rect x="600" y="320" width="190" height="50" rx="10" fill="#faf5ff" stroke="#9747ff" stroke-width="2"/>
+    <text x="695" y="350" text-anchor="middle" font-size="13" font-weight="600">CLI: show-user / merge-users</text>
+    <rect x="754" y="310" width="40" height="18" rx="9" fill="#9747ff"/>
+    <text x="774" y="323" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NEW</text>
+
+    <!-- edges -->
+    <path class="edge" d="M180 58H328" marker-end="url(#arr)"/>
+    <text class="edge-label" x="255" y="50" text-anchor="middle">通知を 30 秒ごとに取得</text>
+    <path class="edge" d="M330 80H182" marker-end="url(#arr)"/>
+    <text class="edge-label" x="255" y="98" text-anchor="middle">投稿</text>
+    <path class="edge" d="M180 268H328" marker-end="url(#arr)"/>
+    <text class="edge-label" x="255" y="260" text-anchor="middle">Gateway イベント</text>
+    <path class="edge" d="M330 290H182" marker-end="url(#arr)"/>
+    <text class="edge-label" x="255" y="308" text-anchor="middle">返信元の取得 / 投稿</text>
+    <path class="edge" d="M510 68C560 68 560 150 598 150" marker-end="url(#arr)"/>
+    <path class="edge" d="M510 278C560 278 560 210 598 210" marker-end="url(#arr)"/>
+    <path class="edge" d="M695 320V242" marker-end="url(#arr)"/>
+    <path class="edge" d="M790 160C830 160 820 88 858 88" marker-end="url(#arr)"/>
+    <path class="edge" d="M790 200C830 200 820 260 858 260" marker-end="url(#arr)"/>
+  </svg>
+  <div class="grid-3">
+    <div class="card card-soft"><h3>binding</h3><p>受け取ったメッセージを共通形式に変換する。投稿と、プラットフォーム上の ID との対応付けを担う。</p></div>
+    <div class="card card-soft"><h3>中核</h3><p>スレッドの特定、履歴の読み込み、モデルの呼び出し、メッセージの保存、ユーザーの解決と統合を担う。</p></div>
+    <div class="card card-soft"><h3>CLI</h3><p>運用者がユーザーを確認し、統合するための入口。</p></div>
+  </div>
+</div>
+</section>
+
+<section class="frame" data-row="1" data-w="1200" data-name="設計判断" data-kind="決定事項"
+  data-summary="12 の設計判断。各カードは「決定」と「理由」を分けて記載し、採用しなかった案は折りたたみに置く。"
+  data-files="internal/service/teobot/users.go&#10;internal/service/teobot/history.go&#10;internal/service/teobot/repository.go&#10;internal/discord/binding.go">
+<div class="fb">
+  <p class="eyebrow">Decisions</p>
+  <h2>設計判断</h2>
+  <p class="frame-intro">各カードの紫の欄が決定、その下が理由。決定の欄だけを拾い読みすれば、何を決めたかが分かる。</p>
+  <div class="grid-3">
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">01</span><h3>ユーザーはアカウントから独立させる</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>Discord のアカウントには、初めて見た時点で専用のユーザーを作り、Mastodon のアカウントとは自動では結び付けない。アカウントはプラットフォーム別の対応表でユーザーに結び付け、新しいユーザーの名前はプラットフォーム上のユーザー名にする。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>名前が一致しても同一人物とは判断できず、誤って結び付けると別人の会話履歴がモデルの文脈に入る。対応表方式は既存の Mastodon と同じ形で、プラットフォームを追加するときは対応表を 1 つ増やせば済む。</p></div>
+      <details><summary>採用しなかった案</summary><p>プラットフォーム種別と外部 ID を持つ汎用の対応表 1 つにまとめる案。既存の対応表とその上のクエリ・移行スクリプトを作り直す必要があるため、既存の形に合わせた。</p></details>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">02</span><h3>ボットはプラットフォームをまたいで 1 ユーザー</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>Discord binding の起動時に、ボットの Discord アカウントを既存のボットのユーザーに対応付ける。すでに別のユーザーに対応付けられている場合は起動を失敗させる。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>保存済みのメッセージがボットの発言かどうかはユーザー ID で判定する。過去の返信の連なりを取り込むときに、ボットの投稿をボットの発言として扱うにはこの対応付けが必要になる。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">03</span><h3>履歴とボット判定はユーザー ID で</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>話し相手との過去の会話はユーザー ID で検索し、保存時にはユーザー ID と出所プラットフォームを必ず記録する。ボット判定もユーザー ID で行う。ID のない入力（デバッグ用 <code>talk</code> コマンド）と、ID が未記録の古いメッセージだけ名前にフォールバックする。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>統合したユーザーは同じ ID を持つので、追加の処理なしに履歴が共有される。名前で判定すると、Discord に「teobot」という名前のユーザーがいた場合にその発言がボットの発言として扱われる。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">04</span><h3>統合は物理的な付け替え</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>1 つのトランザクションで、統合元の対応付けとメッセージを統合先へ付け替え、統合元を削除する。名前は統合先のものを残し、取り消し機能は用意しない。自分自身への統合と、ボットが統合元・統合先のどちらかになる統合は拒否する。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>付け替えれば全クエリが単純な ID の一致のまま動く。各メッセージには投稿時のユーザー名が残るので、誤って統合しても手作業で切り分ける手がかりがある。ボットと人間を統合すると、人間の発言がボットの発言としてモデルに渡ってしまう。</p></div>
+      <details><summary>採用しなかった案</summary><p>統合先を指す参照をユーザー行に持たせ、参照時に代表ユーザーへ解決する案。取り消しは容易になるが、ユーザーを扱う全クエリに解決処理が要り、多段の統合も考慮が必要になる。統合は稀な運用操作なので単純さを優先した。</p></details>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">05</span><h3>Discord メッセージとの対応は別テーブル</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>「Discord のメッセージ ID → ておくれロボのメッセージ」の対応表を持ち、1 つの応答を分割投稿した場合は全部分を同じメッセージに対応付ける。ユーザーの発言も、保存と同じトランザクションで対応付ける。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>Mastodon では最後に投稿した ID だけをメッセージ行に持つので、途中の分割部分への返信は既知のスレッドとして辿れない。別テーブルなら 1 対多を表せ、メッセージ表にプラットフォーム固有の列を増やさずに済む。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">06</span><h3>出所プラットフォームを記録する</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>各メッセージに出所のプラットフォームを記録し、既存の行はすべて Mastodon とする。モデルに渡すメタデータのプラットフォーム表記にこの値を使い、ボットの応答には投稿先のプラットフォームを記録する。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>過去の会話や最近の会話には両プラットフォームのメッセージが混ざり、出所が分からないと同名の別人を区別できない。システムプロンプトにも、Discord での活動と、同名のユーザーが同一人物とは限らないことを追記した。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">07</span><h3>応答する条件</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>DM、ボットへのユーザーメンション、ボットの発言への返信（返信時の通知がオフでも対象）に応答する。ボット自身・他のボット・システムメッセージは無視し、転送は返信として扱わない。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>Mastodon の「メンションに応答する」振る舞いに揃えつつ、Discord では返信時の通知を切れるので返信も条件に含める。他のボットを無視するのは、ボット同士の応答の無限ループを防ぐため。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">08</span><h3>スレッドの再構成</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>返信元を遡り、既知のメッセージに当たるまで（最大 20 件）の未知の部分だけを取り込んで、既知のメッセージに続けて保存する。既知に当たらなければ新しいスレッドにする。直接の返信元を取得できなければ新しいスレッドで応答し、途中の祖先を取得できなければそこで打ち切る。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>Mastodon 側は毎回祖先全体を取り込み直し、同じ投稿が重複して保存される。Discord ではメッセージの対応付けが一意で重複取り込みはできず、既知の部分を再利用すれば会話の分岐も保たれる。</p></div>
+      <p class="see-also">→ 詳細は「スレッドの再構成」フレーム</p>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">09</span><h3>文脈のアクセス制御</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>文脈の候補となる各メッセージを、応答の投稿先から見た区分に分類し、許可表で可否を決める。許可表にない組と、公開範囲が分からないメッセージは拒否する。現在のスレッドに許可されないメッセージがあれば応答しない。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>モデルは渡された内容に応答の中で言及しうる。漏れるかどうかは、メッセージを見られた人の範囲と応答を見る人の範囲の関係で決まるので、投稿先を基準に判定する。</p></div>
+      <p class="see-also">→ 詳細は「文脈のアクセス制御」フレーム</p>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">10</span><h3>画像は保存しない</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>PNG / JPEG / WebP / GIF で 5 MB 以下の添付画像を、話しかけたメッセージに限り Discord 上の URL のままモデルに渡す。画像も URL も DB には保存せず、スレッドの続きでは過去の画像は渡らない。ボット自身の投稿の画像は扱わない。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>Discord の添付 URL は一定時間で失効し、スレッドの続きでは過去の画像もモデルに再送する。URL を保存すると古いスレッドの続きで応答生成ごと失敗し、データを保存すると DB の容量が大きく増える。</p></div>
+      <details><summary>採用しなかった案</summary><p>受信時にダウンロードして data URL で保存する案。続きでも画像を参照できるが、1 枚あたり最大約 6.7 MB が DB に入る。過去の画像を参照する手段は別途検討する。</p></details>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">11</span><h3>投稿時の通知の抑制</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>応答本文のメンションは誰にも通知せず、返信先の作者への通知は最初の分割部分だけで行う。2 つ目以降は直前の部分への返信として連ね、1 件の上限は 1,900 文字とする。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>モデルの出力に <code>@everyone</code> やメンションが含まれても通知を飛ばさない。Mastodon は文字列置換で回避しているが、Discord は投稿 API の指定で確実に抑止できる。連ねておけば、後から遡るときに分割部分も辿れる。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">12</span><h3>並行処理と障害の分離</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>Discord の応答処理は 1 件ずつ直列に実行する。サーバーは設定済みのプラットフォームの binding を並行して動かし、片方が止まっても他方は続行する。終了シグナルで両方を止める。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>スレッドの保存は直列化可能分離レベルのトランザクションで、並行に実行すると衝突しうる。Discord の設定ミスで Mastodon まで止めたり再起動ループに陥らせたりしない。代わりに、Discord の起動失敗はログにしか現れない。</p></div>
+    </article>
+
+  </div>
+</div>
+</section>
+
+<section class="frame" data-row="1" data-w="1200" data-name="文脈のアクセス制御" data-kind="決定事項"
+  data-summary="モデルに渡す文脈を、応答の投稿先から見た公開範囲で選ぶ仕組み。区分、許可表、スレッド単位の判定、現在のスレッドの保護、Mastodon の返信の公開範囲。"
+  data-files="internal/service/teobot/acl.go — Destination, Categorize, allowsCategory&#10;internal/discord/location.go — locate, everyoneCanView&#10;internal/service/teobot/talk.go — Talk&#10;internal/mastodon/binding.go — replyVisibility">
+<div class="fb">
+  <p class="eyebrow">Access Control</p>
+  <h2>文脈のアクセス制御</h2>
+  <p class="frame-intro">文脈の候補となる各メッセージを、応答の投稿先から見た区分に分類し、区分と投稿先の組ごとに可否を決める。文脈の種類は、現在のスレッド、話し相手との過去のスレッド、最近の会話の 3 つ。「可」は 3 種類すべてで使えることを表す。</p>
+  <table class="tbl">
+    <thead><tr><th scope="col">区分</th><th scope="col">内容</th><th scope="col">Mastodon（公開・未収載）</th><th scope="col">Mastodon（フォロワー限定・ダイレクト）</th><th scope="col">Discord</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Mastodon 公開</th><td>公開・未収載の投稿</td><td><span class="pill pill-green">可</span></td><td><span class="pill pill-green">可</span></td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">Mastodon 非公開</th><td>フォロワー限定・ダイレクトの投稿</td><td><span class="pill pill-red">不可</span></td><td><span class="pill pill-orange">現在のスレッドのみ</span></td><td><span class="pill pill-red">不可</span></td></tr>
+      <tr><th scope="row">Discord 同一スコープ</th><td>投稿先と同じサーバー・同じスコープ。DM では同じ DM</td><td><span class="pill pill-gray">—</span></td><td><span class="pill pill-gray">—</span></td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">Discord 同一サーバーの公開チャンネル</th><td>同じサーバーで、スコープが異なる公開のメッセージ</td><td><span class="pill pill-gray">—</span></td><td><span class="pill pill-gray">—</span></td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">Discord 同一サーバーの非公開チャンネル</th><td>同じサーバーで、スコープが異なる非公開のメッセージ。プライベートスレッドを含む</td><td><span class="pill pill-gray">—</span></td><td><span class="pill pill-gray">—</span></td><td><span class="pill pill-red">不可</span></td></tr>
+      <tr><th scope="row">Discord その他</th><td>別のサーバーや別の DM。投稿先が Mastodon なら Discord のメッセージはすべてここ</td><td><span class="pill pill-red">不可</span></td><td><span class="pill pill-red">不可</span></td><td><span class="pill pill-red">不可</span></td></tr>
+      <tr><th scope="row">不明</th><td>場所と公開範囲の記録がない Discord のメッセージ</td><td><span class="pill pill-red">不可</span></td><td><span class="pill pill-red">不可</span></td><td><span class="pill pill-red">不可</span></td></tr>
+    </tbody>
+  </table>
+  <p class="frame-intro" style="margin-top:12px !important">「—」はその投稿先では生じない組。スコープは公開範囲を決めるチャンネルで、公開スレッドとフォーラムの投稿では親チャンネル、それ以外では投稿されたチャンネルそのもの。</p>
+  <div class="grid-3">
+    <div class="card card-soft"><h3>Discord はサーバーの中に閉じる</h3><p>サーバーの外へ持ち出すと、メンバー以外の誰に見えるかを投稿先ごとに場合分けする必要があり、見落としの余地が大きい。Mastodon の公開投稿は誰でも見られるので Discord の文脈に入れてよい。</p></div>
+    <div class="card card-soft"><h3>Mastodon の非公開はスレッドの中に閉じる</h3><p>フォロワー限定の返信は話し相手以外のフォロワーにも見え、ダイレクトも複数の宛先を持てる。記録している区分は公開・非公開の 2 段階で、フォロワー限定とダイレクトを区別できない。</p></div>
+    <div class="card card-soft"><h3>第三者の同意は問わない</h3><p>区分は公開範囲だけで決める。同じ範囲の人にはすでに見えていた発言なので、その範囲の中で使っても新たに見える人は増えない。</p></div>
+  </div>
+  <div class="divider"></div>
+  <h3>Discord での具体例</h3>
+  <p>同じサーバーに公開チャンネル #general と非公開チャンネル #secret があり、#secret の下に公開スレッドとプライベートスレッドが 1 つずつある場合。</p>
+  <table class="tbl">
+    <thead><tr><th scope="col">話しかけた場所</th><th scope="col">過去の会話の場所</th><th scope="col">区分</th><th scope="col">可否</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">#secret</th><td>#secret</td><td>Discord 同一スコープ</td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">#secret</th><td>#secret の公開スレッド</td><td>Discord 同一スコープ</td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">#secret の公開スレッド</th><td>#secret</td><td>Discord 同一スコープ</td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">#secret</th><td>#general</td><td>Discord 同一サーバーの公開チャンネル</td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">#general</th><td>#secret</td><td>Discord 同一サーバーの非公開チャンネル</td><td><span class="pill pill-red">不可</span></td></tr>
+      <tr><th scope="row">#secret のプライベートスレッド</th><td>同じプライベートスレッド</td><td>Discord 同一スコープ</td><td><span class="pill pill-green">可</span></td></tr>
+      <tr><th scope="row">#secret</th><td>#secret のプライベートスレッド</td><td>Discord 同一サーバーの非公開チャンネル</td><td><span class="pill pill-red">不可</span></td></tr>
+      <tr><th scope="row">#secret のプライベートスレッド</th><td>#secret</td><td>Discord 同一サーバーの非公開チャンネル</td><td><span class="pill pill-red">不可</span></td></tr>
+      <tr><th scope="row">#secret</th><td>別のサーバーのチャンネル</td><td>Discord その他</td><td><span class="pill pill-red">不可</span></td></tr>
+    </tbody>
+  </table>
+  <div class="grid-2" style="margin-top:16px">
+    <div class="card card-soft"><h3>公開スレッドは親と同じスコープ</h3><p>公開スレッドと親チャンネルのスコープはどちらも親チャンネル。公開スレッドには親を見られる人なら誰でも参加できるので、見られる人の範囲は同じになる。</p></div>
+    <div class="card card-soft"><h3>プライベートスレッドは独立したスコープ</h3><p>親チャンネルのメンバー全員が招待されているとは限らないので、スレッドの会話を親で使うと漏れる。逆向きは通常は漏れにくいが、権限の組み合わせを確かめずに済むよう、区分を単純に保って不可とした。</p></div>
+  </div>
+  <div class="divider"></div>
+  <div class="grid-3">
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">A1</span><h3>公開範囲は投稿時点で記録する</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>公開範囲は投稿された時点のものをメッセージと一緒に記録し、後から変わっても追従しない。Mastodon は公開・未収載を公開、フォロワー限定・ダイレクトを非公開とする従来の区分のまま。ボットの応答には投稿先の公開範囲を記録する。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>ボットに話しかけた時点で、その発言はすでにその範囲の人に見えていた。後からの変化に追従するには、権限の変更を監視し続ける必要がある。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">A2</span><h3>Discord の公開範囲の判定</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>@everyone ロールがチャンネルを閲覧できれば公開、それ以外は非公開。権限は基本権限にチャンネル固有の上書きを適用して求め、管理者権限があれば閲覧できるとみなす。公開スレッドとフォーラムの投稿は親に従い、プライベートスレッドと DM は非公開。情報を取得できなければ非公開。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>公開スレッドには親チャンネルを見られる人なら誰でも参加できるので、親と同じ範囲として扱える。プライベートスレッドは招待された人にしか見えない。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">A3</span><h3>スレッド単位の判定</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>過去のスレッドは、すべてのメッセージが許可される場合に限り文脈に入れ、1 件でも許可されなければスレッドごと除外する。最近の会話はメッセージごとに判定し、新しい順に最大 1,000 件を調べて 50 件を集める。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>許可されたメッセージ、特にボットの応答は、許可されないメッセージを引用・要約している可能性がある。ボットの応答は投稿先の公開範囲で記録され、生成時の文脈もその範囲で許可されたものに限られるので、最近の会話はメッセージ単位でも漏れない。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">A4</span><h3>現在のスレッドの保護</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>現在のスレッドと受け取ったメッセージに、投稿先で許可されないメッセージが 1 件でもあれば応答を生成しない。受け取ったメッセージ自体が許可されない場合は、スレッドを作る前に止める。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>一部を除いて渡すと会話が成り立たず、全体を渡せば漏れる。通常の経路では、Mastodon は返信の公開範囲の調整により、Discord は同じチャンネル内の返信しか辿らないことによりこの状態にならないので、起きたら不整合として止める。</p></div>
+    </article>
+
+    <article class="card decision-card">
+      <div class="decision-head"><span class="num">A5</span><h3>Mastodon の返信の公開範囲</h3></div>
+      <div class="block-decision"><span class="block-label">決定</span><p>受け取った投稿とその祖先のうち、最も狭い公開範囲で返信する（公開 &lt; 未収載 &lt; フォロワー限定 &lt; ダイレクト、未知はダイレクト）。スレッドの途中への返信では、既知のスレッドでも祖先を毎回取得し、失敗したら応答しない。</p></div>
+      <div class="block-reason"><span class="block-label">理由</span><p>従来は返信先の公開範囲をそのまま使っており、フォロワー限定のスレッドの途中に公開の投稿が来ると、スレッドを踏まえた応答が公開で投稿されていた。保存済みの区分ではフォロワー限定とダイレクトを区別できないので、Mastodon から取得する。</p></div>
+    </article>
+
+  </div>
+</div>
+</section>
+
+<!-- ============ ROW 2 ============ -->
+
+<section class="frame" data-row="2" data-w="900" data-name="スレッドの再構成" data-kind="図"
+  data-summary="返信元を既知のメッセージまで遡り、未知の部分だけを取り込んで保存先のスレッドを決める流れ。"
+  data-files="internal/discord/binding.go — findReplyTarget, fetchParent&#10;internal/service/teobot/history.go — ExtendThread">
+<div class="fb">
+  <p class="eyebrow">Flow</p>
+  <h2>スレッドの再構成</h2>
+  <p class="frame-intro">返信されたメッセージから返信元を遡る。取り込むのは、既知のメッセージに当たるまでの未知の部分だけ。</p>
+  <svg class="diagram" viewBox="0 0 860 620" role="img" aria-label="返信元を遡り、既知なら起点として既存スレッドに追記または分岐、未知なら連なりに加えて最大20件まで遡り、既知に当たらなければ新しいスレッドを作るフローチャート。">
+    <defs>
+      <marker id="arr2" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#8c8c8c"/></marker>
+    </defs>
+    <!-- S -->
+    <rect x="320" y="16" width="200" height="44" rx="22" fill="#f5f5f5" stroke="#d9d9d9"/>
+    <text x="420" y="43" text-anchor="middle" font-size="13" font-weight="600">返信されたメッセージ</text>
+    <path class="edge" d="M420 60V90" marker-end="url(#arr2)"/>
+    <!-- P -->
+    <polygon points="420,92 530,132 420,172 310,132" fill="#fff7e6" stroke="#ffa629" stroke-width="1.5"/>
+    <text x="420" y="137" text-anchor="middle" font-size="13">返信元を取得できるか</text>
+    <path class="edge" d="M530 132H618" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="574" y="124" text-anchor="middle">いいえ</text>
+    <rect x="620" y="110" width="200" height="44" rx="8" fill="#e5f4ff" stroke="#0d99ff" stroke-width="1.5"/>
+    <text x="720" y="137" text-anchor="middle" font-size="13" font-weight="600">新しいスレッドで応答</text>
+    <path class="edge" d="M420 172V210" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="430" y="196">はい</text>
+    <!-- K -->
+    <polygon points="420,212 530,252 420,292 310,252" fill="#fff7e6" stroke="#ffa629" stroke-width="1.5"/>
+    <text x="420" y="257" text-anchor="middle" font-size="13">返信元は既知か</text>
+    <path class="edge" d="M530 252H618" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="574" y="244" text-anchor="middle">はい</text>
+    <rect x="620" y="230" width="200" height="44" rx="8" fill="#f1e8ff" stroke="#9747ff" stroke-width="1.5"/>
+    <text x="720" y="257" text-anchor="middle" font-size="13" font-weight="600">既知メッセージを起点にする</text>
+    <path class="edge" d="M420 292V330" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="430" y="316">いいえ</text>
+    <!-- C -->
+    <rect x="300" y="332" width="240" height="52" rx="8" fill="#fff" stroke="#d9d9d9"/>
+    <text x="420" y="354" text-anchor="middle" font-size="13">未知の連なりに追加して</text>
+    <text x="420" y="374" text-anchor="middle" font-size="13">さらに返信元へ</text>
+    <path class="edge" d="M420 384V418" marker-end="url(#arr2)"/>
+    <!-- L -->
+    <polygon points="420,420 540,464 420,508 300,464" fill="#fff7e6" stroke="#ffa629" stroke-width="1.5"/>
+    <text x="420" y="459" text-anchor="middle" font-size="13">20 件に達したか</text>
+    <text x="420" y="477" text-anchor="middle" font-size="13">/ 返信元がないか</text>
+    <path class="edge" d="M300 464H200V252H308" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="250" y="456" text-anchor="middle">いいえ</text>
+    <path class="edge" d="M420 508V546" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="430" y="532">はい</text>
+    <!-- I -->
+    <rect x="300" y="548" width="240" height="52" rx="8" fill="#e5f4ff" stroke="#0d99ff" stroke-width="1.5"/>
+    <text x="420" y="570" text-anchor="middle" font-size="13" font-weight="600">未知の連なりだけで</text>
+    <text x="420" y="590" text-anchor="middle" font-size="13" font-weight="600">新しいスレッドを作る</text>
+    <!-- A -> E -->
+    <path class="edge" d="M720 274V318" marker-end="url(#arr2)"/>
+    <polygon points="720,320 840,364 720,408 600,364" fill="#fff7e6" stroke="#ffa629" stroke-width="1.5"/>
+    <text x="720" y="359" text-anchor="middle" font-size="13">起点で終わる</text>
+    <text x="720" y="377" text-anchor="middle" font-size="13">進行中スレッドがあるか</text>
+    <path class="edge" d="M720 408V430H650V458" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="676" y="424" text-anchor="middle">はい</text>
+    <path class="edge" d="M720 430H790V458" marker-end="url(#arr2)"/>
+    <text class="edge-label" x="764" y="424" text-anchor="middle">いいえ</text>
+    <rect x="590" y="460" width="120" height="52" rx="8" fill="#e5f4ff" stroke="#0d99ff" stroke-width="1.5"/>
+    <text x="650" y="482" text-anchor="middle" font-size="13" font-weight="600">そのスレッドに</text>
+    <text x="650" y="502" text-anchor="middle" font-size="13" font-weight="600">追記</text>
+    <rect x="730" y="460" width="120" height="52" rx="8" fill="#e5f4ff" stroke="#0d99ff" stroke-width="1.5"/>
+    <text x="790" y="482" text-anchor="middle" font-size="13" font-weight="600">起点で分岐した</text>
+    <text x="790" y="502" text-anchor="middle" font-size="13" font-weight="600">スレッドに追記</text>
+  </svg>
+  <div class="legend">
+    <span><i style="border-color:#ffa629;background:#fff7e6"></i>判定</span>
+    <span><i style="border-color:#9747ff;background:#f1e8ff"></i>既知メッセージ</span>
+    <span><i style="border-color:#0d99ff;background:#e5f4ff"></i>保存先の決定</span>
+  </div>
+</div>
+</section>
+
+<section class="frame" data-row="2" data-w="1000" data-name="データモデル" data-kind="図"
+  data-summary="マイグレーション 0008 と 0009 で追加したテーブル・列と、既存テーブルとの関係。"
+  data-files="db/migrations/0008_discord.up.sql&#10;db/migrations/0009_discord_message_locations.up.sql&#10;query.sql&#10;internal/db/query.sql.go">
+<div class="fb">
+  <p class="eyebrow">Data Model</p>
+  <h2>データモデル</h2>
+  <p class="frame-intro">紫の枠がマイグレーション 0008 と 0009 で追加したもの。<code>chatgpt_messages</code> には出所の列を追加した。</p>
+  <svg class="diagram" viewBox="0 0 960 600" role="img" aria-label="users に mastodon_user_mappings と discord_user_mappings と chatgpt_messages が紐づき、chatgpt_messages に discord_message_mappings、discord_message_locations、chatgpt_threads_rel が紐づく ER 図。">
+    <g font-size="12">
+      <!-- relations (drawn first) -->
+      <path class="edge" d="M300 93C340 93 340 67 380 67"/>
+      <path class="edge" d="M680 93C640 93 620 67 580 67"/>
+      <path class="edge" d="M480 220V106"/>
+      <path class="edge" d="M680 359C640 359 640 267 600 267"/>
+      <path class="edge" d="M280 333C320 333 320 267 360 267"/>
+      <path class="edge" d="M20 307H8V467H20"/>
+      <path class="edge" d="M600 363C640 363 640 467 680 467"/>
+      <circle cx="680" cy="467" r="4" fill="#8c8c8c"/>
+      <circle cx="300" cy="93" r="4" fill="#8c8c8c"/><circle cx="680" cy="93" r="4" fill="#8c8c8c"/>
+      <circle cx="480" cy="220" r="4" fill="#8c8c8c"/><circle cx="680" cy="359" r="4" fill="#8c8c8c"/>
+      <circle cx="280" cy="333" r="4" fill="#8c8c8c"/><circle cx="20" cy="307" r="4" fill="#8c8c8c"/>
+
+      <!-- users -->
+      <rect x="380" y="20" width="200" height="86" rx="8" fill="#fff" stroke="#bdbdbd"/>
+      <path d="M380 54H580" stroke="#e0e0e0"/>
+      <text x="394" y="42" font-weight="700" font-size="13">users</text>
+      <text x="394" y="72">id</text><text x="566" y="72" text-anchor="end" class="small">uuid PK</text>
+      <text x="394" y="98">name</text><text x="566" y="98" text-anchor="end" class="small">text</text>
+
+      <!-- mastodon_user_mappings -->
+      <rect x="20" y="20" width="280" height="86" rx="8" fill="#fff" stroke="#bdbdbd"/>
+      <path d="M20 54H300" stroke="#e0e0e0"/>
+      <text x="34" y="42" font-weight="700" font-size="13">mastodon_user_mappings</text>
+      <text x="34" y="72">mastodon_account_id</text><text x="286" y="72" text-anchor="end" class="small">text UK</text>
+      <text x="34" y="98">user_id</text><text x="286" y="98" text-anchor="end" class="small">uuid FK</text>
+
+      <!-- discord_user_mappings -->
+      <rect x="680" y="20" width="260" height="86" rx="8" fill="#faf5ff" stroke="#9747ff" stroke-width="2"/>
+      <path d="M680 54H940" stroke="#e5d4ff"/>
+      <text x="694" y="42" font-weight="700" font-size="13">discord_user_mappings</text>
+      <rect x="888" y="29" width="40" height="17" rx="8.5" fill="#9747ff"/><text x="908" y="41" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NEW</text>
+      <text x="694" y="72">discord_user_id</text><text x="926" y="72" text-anchor="end" class="small">text UK</text>
+      <text x="694" y="98">user_id</text><text x="926" y="98" text-anchor="end" class="small">uuid FK</text>
+
+      <!-- chatgpt_messages -->
+      <rect x="360" y="220" width="240" height="164" rx="8" fill="#fff" stroke="#bdbdbd"/>
+      <path d="M360 254H600" stroke="#e0e0e0"/>
+      <text x="374" y="242" font-weight="700" font-size="13">chatgpt_messages</text>
+      <text x="374" y="272">id</text><text x="586" y="272" text-anchor="end" class="small">uuid PK</text>
+      <text x="374" y="298">user_id</text><text x="586" y="298" text-anchor="end" class="small">uuid FK</text>
+      <rect x="362" y="306" width="236" height="24" fill="#f1e8ff"/>
+      <text x="374" y="323" fill="#7a2ee0" font-weight="600">channel_type</text><text x="586" y="323" text-anchor="end" fill="#7a2ee0">NEW · 既定 mastodon</text>
+      <text x="374" y="350">user_name</text><text x="586" y="350" text-anchor="end" class="small">varchar</text>
+      <text x="374" y="376">mastodon_status_id</text><text x="586" y="376" text-anchor="end" class="small">varchar</text>
+
+      <!-- discord_message_mappings -->
+      <rect x="680" y="260" width="260" height="112" rx="8" fill="#faf5ff" stroke="#9747ff" stroke-width="2"/>
+      <path d="M680 294H940" stroke="#e5d4ff"/>
+      <text x="694" y="282" font-weight="700" font-size="13">discord_message_mappings</text>
+      <rect x="888" y="269" width="40" height="17" rx="8.5" fill="#9747ff"/><text x="908" y="281" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NEW</text>
+      <text x="694" y="312">discord_message_id</text><text x="926" y="312" text-anchor="end" class="small">text PK</text>
+      <text x="694" y="338">discord_channel_id</text><text x="926" y="338" text-anchor="end" class="small">text</text>
+      <text x="694" y="364">chatgpt_message_id</text><text x="926" y="364" text-anchor="end" class="small">uuid FK</text>
+
+      <!-- discord_message_locations -->
+      <rect x="680" y="400" width="260" height="164" rx="8" fill="#faf5ff" stroke="#9747ff" stroke-width="2"/>
+      <path d="M680 434H940" stroke="#e5d4ff"/>
+      <text x="694" y="422" font-weight="700" font-size="13">discord_message_locations</text>
+      <rect x="888" y="409" width="40" height="17" rx="8.5" fill="#9747ff"/><text x="908" y="421" text-anchor="middle" font-size="10" font-weight="700" fill="#fff">NEW</text>
+      <text x="694" y="452">chatgpt_message_id</text><text x="926" y="452" text-anchor="end" class="small">uuid PK</text>
+      <text x="694" y="478">guild_id</text><text x="926" y="478" text-anchor="end" class="small">text · DM は NULL</text>
+      <text x="694" y="504">channel_id</text><text x="926" y="504" text-anchor="end" class="small">text</text>
+      <text x="694" y="530">scope_channel_id</text><text x="926" y="530" text-anchor="end" class="small">text</text>
+      <text x="694" y="556">visibility</text><text x="926" y="556" text-anchor="end" class="small">public / private</text>
+
+      <!-- chatgpt_threads_rel -->
+      <rect x="20" y="260" width="260" height="112" rx="8" fill="#fff" stroke="#bdbdbd"/>
+      <path d="M20 294H280" stroke="#e0e0e0"/>
+      <text x="34" y="282" font-weight="700" font-size="13">chatgpt_threads_rel</text>
+      <text x="34" y="312">thread_id</text><text x="266" y="312" text-anchor="end" class="small">uuid FK</text>
+      <text x="34" y="338">chatgpt_message_id</text><text x="266" y="338" text-anchor="end" class="small">uuid FK</text>
+      <text x="34" y="364">sequence_num</text><text x="266" y="364" text-anchor="end" class="small">int</text>
+
+      <!-- chatgpt_threads -->
+      <rect x="20" y="420" width="260" height="60" rx="8" fill="#fff" stroke="#bdbdbd"/>
+      <path d="M20 454H280" stroke="#e0e0e0"/>
+      <text x="34" y="442" font-weight="700" font-size="13">chatgpt_threads</text>
+      <text x="34" y="472">id</text><text x="266" y="472" text-anchor="end" class="small">uuid PK</text>
+    </g>
+  </svg>
+  <div class="grid-2">
+    <div class="card card-soft"><h3>discord_user_mappings</h3><p>Discord のユーザー ID（snowflake）からユーザーへの対応。Discord のユーザー ID は一意で、ユーザー ID に索引を張る。</p></div>
+    <div class="card card-soft"><h3>discord_message_mappings</h3><p>Discord のメッセージ ID から、ておくれロボのメッセージへの対応。主キーは Discord のメッセージ ID で、チャンネル ID も保持する。同じ ID の挿入は無視する。</p></div>
+    <div class="card card-soft"><h3>discord_message_locations（0009）</h3><p>Discord のメッセージの場所と投稿時点の公開範囲。メッセージ 1 件につき 1 行で、分割投稿した応答も 1 行。サーバー ID とスコープのチャンネル ID に索引を張り、同じメッセージの挿入は無視する。</p></div>
+    <div class="card card-soft"><h3>chatgpt_messages.channel_type</h3><p>メッセージの出所プラットフォーム（<code>mastodon</code> / <code>discord</code>）。NOT NULL、既定値は <code>mastodon</code>。Mastodon の公開範囲には既存の <code>privacy_level</code> を使い、値のない行は非公開とする。</p></div>
+    <div class="card card-soft"><h3>索引</h3><p>メッセージの（ユーザー ID, 時刻）は ID による履歴検索に、Mastodon 対応表のユーザー ID は統合時の付け替えに使う。</p></div>
+  </div>
+</div>
+</section>
+
+<section class="frame" data-row="2" data-w="1000" data-name="メッセージ処理の流れ" data-kind="図"
+  data-summary="Discord でメッセージを受け取ってから応答を投稿・記録するまでの順序と、モデルに渡すメッセージの形。"
+  data-files="internal/discord/binding.go — handleMessage, ReplyAndPost, convertToMessage, postReply&#10;internal/discord/location.go — locate&#10;internal/service/teobot/talk.go — Talk&#10;internal/service/teobot/response.go — PostableText">
+<div class="fb">
+  <p class="eyebrow">Sequence</p>
+  <h2>メッセージ処理の流れ</h2>
+  <p class="frame-intro">応答の生成中は、入力中の表示を 8 秒ごとに送り直す。点線の枠は、返信元が未知の場合だけ行う処理。</p>
+  <svg class="diagram" id="seq" role="img" aria-label="Discord ユーザーのメッセージを binding が受け取り、返信元の検索とユーザー解決を経て中核が応答を生成・保存し、binding が投稿して Discord メッセージ ID を記録するシーケンス図。"></svg>
+  <div class="divider"></div>
+  <div class="grid-2">
+    <div>
+      <h3>モデルに渡すメッセージの形</h3>
+      <p>メンションを <code>@ユーザー名</code> に置き換え、冒頭のメンションを除いて末尾にメタデータを付ける。項目は Mastodon の形式に揃えた。ボット自身の過去の投稿にはメタデータを付けない。</p>
+      <p><code>Location</code> は DM なら <code>DM</code>、サーバーなら「#チャンネル名（サーバー名）」。名前を引けないときは <code>guild channel</code>。<code>Visibility</code> は判定して記録した公開範囲（<code>public</code> / <code>private</code>）。</p>
+    </div>
+    <div>
+<p class="code-title">モデルへの入力例</p>
+<pre class="code">こんにちは @alice
+&lt;metadata&gt;
+Account: alice (Alice)
+Posted At: 2026-11-28T12:34:56Z
+Location: #general (サーバー名)
+Visibility: public
+&lt;/metadata&gt;</pre>
+    </div>
+  </div>
+  <div class="divider"></div>
+  <h3>応答の投稿と記録</h3>
+  <p>モデルの出力末尾の <code>&lt;responseMeta&gt;</code> 部分を取り除いてから投稿する。真面目度のメトリクスは取り除くときに記録し、この処理は Mastodon binding と共通にした。分割投稿の途中で失敗しても、投稿できた分の Discord メッセージ ID は記録したうえでエラーとして報告する。</p>
+</div>
+</section>
+
+<!-- ============ ROW 3 ============ -->
+
+<section class="frame" data-row="3" data-w="680" data-name="マイグレーション" data-kind="運用"
+  data-summary="0008 はテーブルと列の追加に加え、同じトランザクションで既存データのユーザー ID と対応付けを補完する。0009 は Discord の場所と公開範囲のテーブルを追加する。"
+  data-files="db/migrations/0008_discord.up.sql&#10;db/migrations/0008_discord.down.sql&#10;db/migrations/0009_discord_message_locations.up.sql&#10;db/migrations/0009_discord_message_locations.down.sql">
+<div class="fb">
+  <p class="eyebrow">Migration</p>
+  <h2>マイグレーション</h2>
+  <p class="frame-intro">0008 は、スキーマの追加と既存データの補完を 1 つのトランザクションで行う。</p>
+  <ol class="steps">
+    <li><div><strong>スキーマの追加</strong><br>2 つの対応表、出所の列、2 つの索引を追加する。</div></li>
+    <li><div><strong>不足している対応付けの作成</strong><br>メッセージがあるのに対応付けのない Mastodon アカウントについて、ユーザーと対応付けを作る。空のユーザー名はボット（<code>teobot</code>）として扱う。</div></li>
+    <li><div><strong>ユーザー ID の補完</strong><br>ユーザー ID が空のメッセージについて、Mastodon の対応表から埋める。</div></li>
+  </ol>
+  <div class="grid-2">
+    <div class="card card-soft"><h3>冪等</h3><p>補完は何度実行しても同じ結果になる。</p></div>
+    <div class="card card-soft"><h3>down の範囲</h3><p>追加したテーブル・列・索引は削除するが、補完したユーザー ID と対応付けは元に戻さない。</p></div>
+  </div>
+  <div class="divider"></div>
+  <div class="callout callout-warn"><strong>注意</strong>以前の不具合で作られた、対応付けもメッセージも持たないユーザー行は残る。動作には影響しないが、ユーザー数を数える用途では過大になる。</div>
+  <div class="divider"></div>
+  <h3>0009</h3>
+  <p>Discord のメッセージの場所と公開範囲のテーブルを追加する。既存データの補完はない。この PR より前に Discord のメッセージは保存されていないので、場所の記録がない Discord のメッセージは生じない。down はテーブルを削除する。</p>
+</div>
+</section>
+
+<section class="frame" data-row="3" data-w="780" data-name="ユーザーの確認と統合" data-kind="運用"
+  data-summary="CLI でユーザーを確認し、統合する手順。-yes を付けない限り変更しない。"
+  data-files="cmd/teobot_new/main.go — doShowUser, doMergeUsers&#10;internal/service/teobot/users.go — FindUserByRef, MergeUsers">
+<div class="fb">
+  <p class="eyebrow">Operation</p>
+  <h2>ユーザーの確認と統合</h2>
+  <p class="frame-intro"><code>merge-users</code> は <code>-yes</code> を付けない限り、統合対象の 2 ユーザーを表示するだけで何も変更しない。本番では、環境変数を持つ稼働中のコンテナ内で実行する。</p>
+  <table class="tbl">
+    <thead><tr><th scope="col">指定形式</th><th scope="col">意味</th><th scope="col">例</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><code>&lt;uuid&gt;</code> / <code>id:&lt;uuid&gt;</code></th><td>ユーザー ID</td><td><code>id:0193…</code></td></tr>
+      <tr><th scope="row"><code>mastodon:&lt;acct&gt;</code></th><td>Mastodon アカウント</td><td><code>mastodon:osa_k</code></td></tr>
+      <tr><th scope="row"><code>discord:&lt;id&gt;</code></th><td>Discord ユーザー ID</td><td><code>discord:1234…</code></td></tr>
+    </tbody>
+  </table>
+  <div class="divider"></div>
+<p class="code-title">手順</p>
+<pre class="code"><span class="c"># 1. 確認</span>
+docker compose exec teobot ./bin/teobot show-user discord:123456789012345678
+<span class="c"># 2. 統合内容の表示（変更しない）</span>
+docker compose exec teobot ./bin/teobot merge-users mastodon:osa_k discord:123456789012345678
+<span class="c"># 3. 統合（取り消せない）</span>
+docker compose exec teobot ./bin/teobot merge-users -yes mastodon:osa_k discord:123456789012345678</pre>
+<p class="code-title" style="margin-top:16px !important">出力例（ID は省略して表記）</p>
+<pre class="code">into: 0193…02 (name="osa_k", mastodon=[osa_k], discord=[], messages=2)
+from: 0193…9a (name="osa_k", mastodon=[], discord=[1234…], messages=2)
+merged: 0193…02 (name="osa_k", mastodon=[osa_k], discord=[1234…], messages=4)</pre>
+</div>
+</section>
+
+<section class="frame" data-row="3" data-w="700" data-name="既存の動作への影響" data-kind="影響範囲"
+  data-summary="Mastodon 側のユーザー解決の不具合修正、保存内容の追加、返信の公開範囲と文脈の絞り込み、サーバー起動条件の変更、システムプロンプトの追記。"
+  data-files="internal/mastodon/binding.go&#10;cmd/teobot_new/main.go&#10;internal/service/teobot/talk.go">
+<div class="fb">
+  <p class="eyebrow">Impact</p>
+  <h2>既存の動作への影響</h2>
+  <p class="frame-intro">Mastodon 側の通知の取得と祖先の取り込みは変えていない。投稿の公開範囲と、モデルに渡す文脈は変わる。</p>
+  <div class="stack">
+    <div class="card"><h3><span class="pill pill-green">修正</span> Mastodon のユーザー解決</h3><p>ユーザーの作成と対応付けを 1 つのトランザクションでコミットするようにした。新しいアカウントからのメッセージのたびにユーザーが増える不具合は解消する。</p></div>
+    <div class="card"><h3><span class="pill pill-blue">変更</span> Mastodon のメッセージ保存</h3><p>ユーザー ID と出所プラットフォームを記録するようになった。ボットの応答の公開範囲は、実際に投稿する公開範囲から決める。</p></div>
+    <div class="card"><h3><span class="pill pill-orange">変更</span> Mastodon の返信の公開範囲</h3><p>スレッド内で最も狭い公開範囲で投稿する。フォロワー限定やダイレクトのスレッドの途中に公開の投稿で話しかけても、返信は狭い方になる。スレッドの途中への返信では Mastodon API の呼び出しが 1 回増える。</p></div>
+    <div class="card"><h3><span class="pill pill-orange">変更</span> 話し相手との過去の会話</h3><p>投稿先で許可されないメッセージを含むスレッドは文脈に入らない。Mastodon の公開の返信では非公開投稿を含むスレッドが除外され、公開範囲の列を追加する前の古いメッセージ（非公開として記録）も同様に除外される。</p></div>
+    <div class="card"><h3><span class="pill pill-blue">変更</span> 最近の会話</h3><p>従来は公開のメッセージを DB 上で新しい順に 50 件取得していた。現在は投稿先ごとに判定するので、Discord では同じスコープの非公開のメッセージも入る。時刻の記録がないメッセージは対象外にした。</p></div>
+    <div class="card"><h3><span class="pill pill-orange">変更</span> サーバーの起動</h3><p>Mastodon の binding は、Mastodon のアクセストークンが設定されているときだけ起動する。どちらのプラットフォームも設定されていない場合はエラーで終了し、SIGINT / SIGTERM で停止する。</p></div>
+    <div class="card"><h3><span class="pill pill-blue">変更</span> システムプロンプト</h3><p>Discord でも活動していること、メタデータからプラットフォームを判別できること、同名のユーザーが同一人物とは限らないことを追記した。</p></div>
+    <div class="card"><h3><span class="pill pill-blue">変更</span> <code>talk</code> コマンド</h3><p>投稿先とみなす Mastodon の公開範囲を <code>-visibility</code> で指定する。既定は <code>public</code>。</p></div>
+  </div>
+</div>
+</section>
+
+<section class="frame" data-row="3" data-w="900" data-name="実装の対応表" data-kind="リファレンス"
+  data-summary="設計上の概念と、実装上のファイル・識別子の対応。"
+  data-files="">
+<div class="fb">
+  <p class="eyebrow">Reference</p>
+  <h2>実装の対応表</h2>
+  <p class="frame-intro">ほかのフレームで使った概念と、実装上の場所の対応。</p>
+  <table class="tbl">
+    <thead><tr><th scope="col">概念</th><th scope="col">ファイル</th><th scope="col">主な識別子</th></tr></thead>
+    <tbody>
+      <tr><th scope="row">Discord binding 全体</th><td><code>internal/discord/binding.go</code></td><td><code>TeobotBinding</code>, <code>Run</code></td></tr>
+      <tr><th scope="row">応答する条件</th><td><code>internal/discord/binding.go</code></td><td><code>shouldRespond</code></td></tr>
+      <tr><th scope="row">スレッドの再構成</th><td><code>internal/discord/binding.go</code></td><td><code>findReplyTarget</code>, <code>fetchParent</code></td></tr>
+      <tr><th scope="row">既知メッセージへの追記</th><td><code>internal/service/teobot/history.go</code></td><td><code>ExtendThread</code></td></tr>
+      <tr><th scope="row">Discord の公開範囲の判定</th><td><code>internal/discord/location.go</code></td><td><code>locate</code>, <code>everyoneCanView</code></td></tr>
+      <tr><th scope="row">投稿先・区分・許可表</th><td><code>internal/service/teobot/acl.go</code></td><td><code>Destination</code>, <code>Categorize</code>, <code>allowsCategory</code></td></tr>
+      <tr><th scope="row">現在のスレッドの保護</th><td><code>internal/service/teobot/talk.go</code></td><td><code>Talk</code>, <code>buildCurrentThreadMessages</code></td></tr>
+      <tr><th scope="row">最近の会話の読み込み</th><td><code>internal/service/teobot/repository.go</code></td><td><code>LoadRecentMessages</code></td></tr>
+      <tr><th scope="row">Mastodon の返信の公開範囲</th><td><code>internal/mastodon/binding.go</code></td><td><code>replyVisibility</code>, <code>GenerateResponse</code></td></tr>
+      <tr><th scope="row">画像の扱い</th><td><code>internal/discord/binding.go</code>, <code>internal/service/teobot/types.go</code></td><td><code>collectImages</code>, <code>TransientImageUrls</code></td></tr>
+      <tr><th scope="row">投稿と通知の抑制</th><td><code>internal/discord/binding.go</code></td><td><code>postReply</code></td></tr>
+      <tr><th scope="row">ユーザーの解決</th><td><code>internal/service/teobot/users.go</code></td><td><code>ResolveMastodonUser</code>, <code>ResolveDiscordUser</code></td></tr>
+      <tr><th scope="row">ボットの Discord アカウント</th><td><code>internal/service/teobot/users.go</code></td><td><code>EnsureDiscordUserMapping</code></td></tr>
+      <tr><th scope="row">ユーザーの統合</th><td><code>internal/service/teobot/users.go</code></td><td><code>MergeUsers</code>, <code>FindUserByRef</code></td></tr>
+      <tr><th scope="row">ID による履歴検索</th><td><code>internal/service/teobot/history.go</code></td><td><code>loadConversationHistory</code></td></tr>
+      <tr><th scope="row">ボット判定</th><td><code>internal/service/teobot/repository.go</code></td><td><code>isBotUser</code></td></tr>
+      <tr><th scope="row">応答メタデータの除去</th><td><code>internal/service/teobot/response.go</code></td><td><code>PostableText</code></td></tr>
+      <tr><th scope="row">CLI とサーバー起動</th><td><code>cmd/teobot_new/main.go</code></td><td><code>runServer</code>, <code>doMergeUsers</code></td></tr>
+      <tr><th scope="row">スキーマと補完</th><td><code>db/migrations/0008_discord.up.sql</code></td><td>—</td></tr>
+      <tr><th scope="row">場所と公開範囲のスキーマ</th><td><code>db/migrations/0009_discord_message_locations.up.sql</code></td><td>—</td></tr>
+    </tbody>
+  </table>
+</div>
+</section>
+
+<!-- ============ ROW 4 ============ -->
+
+<section class="frame" data-row="4" data-w="640" data-name="設定" data-kind="運用"
+  data-summary="追加した環境変数と、Discord の Developer Portal で必要な設定。"
+  data-files="internal/config/config.go">
+<div class="fb">
+  <p class="eyebrow">Configuration</p>
+  <h2>設定</h2>
+  <p class="frame-intro">Discord を使う場合だけ設定する。</p>
+  <table class="tbl">
+    <thead><tr><th scope="col">環境変数</th><th scope="col">必須</th><th scope="col">内容</th></tr></thead>
+    <tbody>
+      <tr><th scope="row"><code>DISCORD_BOT_TOKEN</code></th><td>Discord を使う場合</td><td>ボットのトークン</td></tr>
+    </tbody>
+  </table>
+  <div class="divider"></div>
+  <h3>Developer Portal</h3>
+  <p>ボットの <strong>Message Content Intent</strong> を有効にする。招待時の権限は次の 4 つ。</p>
+  <ul class="chip-list">
+    <li>View Channels</li>
+    <li>Send Messages</li>
+    <li>Send Messages in Threads</li>
+    <li>Read Message History（返信元を遡るために必要）</li>
+  </ul>
+  <p>公開範囲の判定に使うチャンネルとロールの情報は Gateway のキャッシュから読み、ない場合は REST API で取得する。追加の権限は要らない。</p>
+</div>
+</section>
+
+<section class="frame" data-row="4" data-w="640" data-name="検証" data-kind="品質"
+  data-summary="実施した検証と、まだ行っていない検証。"
+  data-files="internal/discord/binding_test.go&#10;internal/mastodon/binding_test.go&#10;internal/service/teobot/acl_test.go&#10;internal/service/teobot/acl_integration_test.go&#10;internal/service/teobot/users_integration_test.go">
+<div class="fb">
+  <p class="eyebrow">Verification</p>
+  <h2>検証</h2>
+  <p class="frame-intro">結合テストは <code>TEOBOT_TEST_DB_URL</code> を設定したときだけ実行される。</p>
+  <ul class="checks">
+    <li class="done"><span class="box"></span><span>応答条件、メッセージ変換、画像の選別、長文の分割と通知抑制の単体テスト</span></li>
+    <li class="done"><span class="box"></span><span>Discord の公開範囲の判定（チャンネル、スレッド、フォーラム、プライベートスレッド、DM、管理者権限、情報の取得失敗）の単体テスト</span></li>
+    <li class="done"><span class="box"></span><span>区分の分類、許可表の全組、Mastodon の返信の公開範囲の単体テスト</span></li>
+    <li class="done"><span class="box"></span><span>使い捨ての PostgreSQL 17.5 でのマイグレーション 0001〜0009（0008 は補完対象のデータを投入して確認）</span></li>
+    <li class="done"><span class="box"></span><span>0008 の down → up の往復と、補完を繰り返しても結果が変わらないこと</span></li>
+    <li class="done"><span class="box"></span><span>ユーザーの解決・統合・履歴共有・Discord 対応付けと場所・スレッド追記・保存しない画像の結合テスト</span></li>
+    <li class="done"><span class="box"></span><span>投稿先ごとの過去のスレッドと最近の会話の絞り込み、DB から復元した公開範囲による現在のスレッドの検査、最近の会話のページ送りの結合テスト</span></li>
+    <li class="done"><span class="box"></span><span>許可表を意図的に緩めると、単体テストと結合テストが失敗すること</span></li>
+    <li class="done"><span class="box"></span><span><code>show-user</code> / <code>merge-users</code> の手動実行（確認表示、統合、ボットを含む統合の拒否）</span></li>
+    <li><span class="box"></span><span>実際の Discord サーバーでの動作確認（公開範囲の判定を含む）</span></li>
+    <li><span class="box"></span><span>モデル呼び出しを含めた応答生成の通し確認</span></li>
+  </ul>
+</div>
+</section>
+
+<section class="frame" data-row="4" data-w="1100" data-name="リスクと未解決の論点" data-kind="リスク"
+  data-summary="現時点で残っているリスクと、今後の検討事項。オレンジは影響が大きいもの、青は再検討・未検証の項目。"
+  data-files="">
+<div class="fb">
+  <p class="eyebrow">Risks &amp; Open Questions</p>
+  <h2>リスクと未解決の論点</h2>
+  <p class="frame-intro">オレンジの付箋は影響が大きいもの、黄色は既知の制約、青は再検討・未検証の項目。</p>
+  <div class="stickies">
+    <div class="sticky sticky-orange">
+      <h3>アクセス制御の導入前に生成された応答</h3>
+      <p>導入前の応答は、非公開投稿を含む過去のスレッドを文脈にして生成された可能性がある。投稿時の公開範囲で記録されているので、公開の応答として文脈に入りうる。</p>
+      <span class="who">プライバシー</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>投稿後の公開範囲の変化</h3>
+      <p>公開チャンネルを後から非公開にしても、それまでのメッセージは公開のまま扱う。メンバーの脱退や、投稿の削除・公開範囲の変更にも追従しない。</p>
+      <span class="who">プライバシー</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>@everyone 以外の権限</h3>
+      <p>公開範囲は @everyone の閲覧権限だけで判定する。多くのメンバーが持つロールでだけ閲覧できるチャンネルは非公開になり、同じサーバーの他のチャンネルでは使われない。個別のメンバーへの閲覧拒否は考慮しない。</p>
+      <span class="who">制約</span>
+    </div>
+    <div class="sticky sticky-blue">
+      <h3>Mastodon の非公開投稿の活用範囲</h3>
+      <p>ダイレクトで 1 対 1 で話している場合でも、過去の非公開スレッドは文脈に入らない。宛先が話し相手だけだと確かめられれば緩められる。</p>
+      <span class="who">将来</span>
+    </div>
+    <div class="sticky sticky-blue">
+      <h3>プライベートスレッドからの親チャンネルの参照</h3>
+      <p>プライベートスレッドの中では親チャンネルの会話を使わない。スレッドのメンバーが親を閲覧できると確かめられれば、同一スコープとして扱うよう緩められる。</p>
+      <span class="who">将来</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>最近の会話の件数不足</h3>
+      <p>許可されないメッセージが続くと、1,000 件を調べても 50 件に満たないことがある。その場合は見つかった分だけを渡す。</p>
+      <span class="who">制約</span>
+    </div>
+    <div class="sticky sticky-orange">
+      <h3>プラットフォーム間は直列化していない</h3>
+      <p>Discord の処理どうしは直列化しているが、Mastodon の処理との間はしていない。同時の保存でトランザクションが衝突すると、その応答は失敗し、再試行されない。</p>
+      <span class="who">信頼性</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>改行のない長い行</h3>
+      <p>分割は行単位なので、改行を含まない 1,900 文字超の行は分割されず、Discord の上限（2,000 文字）を超えて投稿に失敗する。応答はプロンプトで 400 文字以内に抑えているため、通常は起きない。</p>
+      <span class="who">制約</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>Gateway 切断中のメッセージ</h3>
+      <p>セッションを再開できない切断の間に届いたメッセージには応答しない。Mastodon のように取りこぼした通知を後から取得する仕組みはない。</p>
+      <span class="who">制約</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>過去の画像を参照できない</h3>
+      <p>Discord ではスレッドの続きで過去の画像をモデルに渡さない。「さっきの画像」を尋ねられても、ボットの過去の応答の内容からしか答えられない。参照する手段は別途検討する。</p>
+      <span class="who">制約</span>
+    </div>
+    <div class="sticky sticky-yellow">
+      <h3>DM での会話の継続</h3>
+      <p>返信機能を使わない DM は毎回新しいスレッドになる。直近の会話は過去の会話として文脈に入るので会話はある程度続くが、同じスレッドとして扱う方が自然な場面がある。</p>
+      <span class="who">制約</span>
+    </div>
+    <div class="sticky sticky-blue">
+      <h3>Discord の起動失敗はログのみ</h3>
+      <p>障害を分離した代わりに、Discord binding の起動失敗は Mastodon の動作を止めず、ログにしか現れない。監視の要否は未検討。</p>
+      <span class="who">運用</span>
+    </div>
+    <div class="sticky sticky-blue">
+      <h3>汎用の対応表への移行</h3>
+      <p>プラットフォームが 3 つ以上になる場合は、プラットフォーム別の対応表をやめ、汎用の対応表 1 つにまとめるか再検討する。</p>
+      <span class="who">将来</span>
+    </div>
+    <div class="sticky sticky-blue">
+      <h3>実 Discord 環境で未検証</h3>
+      <p>Gateway への接続、権限、公開範囲の判定、返信の連なりの取得、分割投稿は、実際の Discord サーバーではまだ確認していない。</p>
+      <span class="who">検証</span>
+    </div>
+  </div>
+</div>
+</section>
+
+</div><!-- /world -->
+<div class="toast" id="toast">ドラッグで移動 · <kbd>⌘/Ctrl</kbd>+ホイールでズーム · <kbd>Shift</kbd>+<kbd>1</kbd> 全体 · ラベルをダブルクリックでフレームへ</div>
+</main>
+
+<!-- ================= RIGHT PANEL ================= -->
+<aside class="panel panel-right" aria-label="プロパティ">
+  <div class="tabs" role="tablist">
+    <button class="tab" role="tab" type="button" id="tab-design" aria-selected="true">デザイン</button>
+    <button class="tab" role="tab" type="button" id="tab-proto" aria-selected="false">プロトタイプ</button>
+  </div>
+  <div id="inspector"></div>
+</aside>
+
+<!-- ================= PRESENTATION HUD ================= -->
+<div class="present-hud" id="hud" role="toolbar" aria-label="プレゼンテーション">
+  <button class="tb-btn" type="button" id="hud-prev" aria-label="前のフレーム">←</button>
+  <span class="hud-name" id="hud-name"></span>
+  <button class="tb-btn" type="button" id="hud-next" aria-label="次のフレーム">→</button>
+  <button class="tb-btn" type="button" id="hud-exit">終了 <kbd>Esc</kbd></button>
+</div>
+
+<script>
+(() => {
+  'use strict';
+
+  const $ = (sel) => document.querySelector(sel);
+  const canvas = $('#canvas');
+  const world = $('#world');
+  const flowSvg = $('#flow');
+  const frames = [...world.querySelectorAll('.frame')];
+  const zoomLabel = $('#zoom-label');
+  const inspector = $('#inspector');
+
+  const GAP_X = 120;
+  const GAP_Y = 200;
+  const MIN_Z = 0.05;
+  const MAX_Z = 4;
+
+  const state = {
+    x: 0, y: 0, z: 1,
+    tool: 'move',
+    space: false,
+    selected: null,
+    mode: 'design',
+    presenting: false,
+    presentIndex: 0,
+    bounds: { x: 0, y: 0, w: 0, h: 0 },
+  };
+
+  const clampZ = (z) => Math.min(MAX_Z, Math.max(MIN_Z, z));
+  const esc = (s) => s.replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  // ---------------- sequence diagram ----------------
+  function renderSequence(svg) {
+    const actors = ['Discord ユーザー', 'Discord', 'Discord binding', 'ておくれロボ中核', 'PostgreSQL'];
+    const steps = [
+      [0, 1, 'メンション / 返信 / DM'],
+      [1, 2, 'メッセージ作成イベント'],
+      [2, 2, '応答条件の判定・直列化ロック'],
+      [2, 2, '場所と公開範囲の判定'],
+      [2, 1, '入力中表示（8 秒ごと）'],
+      [2, 3, '返信元の検索'],
+      [3, 4, 'Discord メッセージ ID で照会'],
+      ['opt-start', '返信元が未知のとき'],
+      [2, 1, '返信元を遡って取得（最大 20 件）'],
+      [2, 3, '未知の連なりを取り込み'],
+      ['opt-end'],
+      [2, 3, 'ユーザーの解決（なければ作成）'],
+      [2, 3, '応答の生成（投稿先を指定）'],
+      [3, 4, '現在のスレッドの読み込み'],
+      [3, 3, '現在のスレッドの検査'],
+      [3, 4, '履歴の読み込み（投稿先で許可されたもの）'],
+      [3, 3, 'モデル呼び出し'],
+      [3, 4, '発言と応答を保存（対応付けと場所を含む）'],
+      [2, 1, '応答を投稿（分割時は連続した返信）'],
+      [2, 3, '投稿した Discord メッセージ ID を記録'],
+      [3, 4, '対応付けを保存'],
+    ];
+    const W = 960, colW = W / actors.length, top = 16, headH = 40, rowH = 40;
+    const xs = actors.map((_, i) => colW * i + colW / 2);
+    let y = top + headH + 30;
+    let out = '<defs><marker id="arr3" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M0 0L10 5L0 10z" fill="#5c5c5c"/></marker></defs>';
+    let body = '';
+    let optStart = null, optLabel = '';
+    for (const s of steps) {
+      if (s[0] === 'opt-start') { optStart = y - 14; optLabel = s[1]; y += 18; continue; }
+      if (s[0] === 'opt-end') {
+        const h = y - optStart - 14;
+        body += `<rect x="${colW * 0.15}" y="${optStart}" width="${W - colW * 0.3}" height="${h}" rx="6" fill="none" stroke="#9747ff" stroke-dasharray="6 4"/>`;
+        body += `<rect x="${colW * 0.15}" y="${optStart}" width="128" height="22" rx="6" fill="#9747ff"/>`;
+        body += `<text x="${colW * 0.15 + 64}" y="${optStart + 15}" text-anchor="middle" font-size="11" font-weight="700" fill="#fff">${esc(optLabel)}</text>`;
+        y += 8;
+        continue;
+      }
+      const [from, to, label] = s;
+      if (from === to) {
+        const x = xs[from];
+        body += `<path class="edge" d="M${x} ${y - 6}h44v18h-42" stroke="#5c5c5c" marker-end="url(#arr3)"/>`;
+        body += `<text x="${x + 52}" y="${y + 7}" font-size="12">${esc(label)}</text>`;
+        y += 14; // the loop is taller than a straight arrow
+      } else {
+        const x1 = xs[from], x2 = xs[to];
+        const dir = x2 > x1 ? 1 : -1;
+        body += `<path class="edge" d="M${x1} ${y}H${x2 - dir * 2}" stroke="#5c5c5c" marker-end="url(#arr3)"/>`;
+        body += `<text x="${(x1 + x2) / 2}" y="${y - 7}" text-anchor="middle" font-size="12">${esc(label)}</text>`;
+      }
+      y += rowH;
+    }
+    const bottom = y;
+    let heads = '';
+    actors.forEach((a, i) => {
+      const x = xs[i];
+      heads += `<path d="M${x} ${top + headH}V${bottom}" stroke="#d9d9d9" stroke-width="1.5" stroke-dasharray="4 4"/>`;
+      const core = i === 2;
+      heads += `<rect x="${x - colW / 2 + 10}" y="${top}" width="${colW - 20}" height="${headH}" rx="8" fill="${core ? '#faf5ff' : '#f5f5f5'}" stroke="${core ? '#9747ff' : '#d9d9d9'}" stroke-width="${core ? 2 : 1}"/>`;
+      heads += `<text x="${x}" y="${top + 25}" text-anchor="middle" font-size="13" font-weight="600">${esc(a)}</text>`;
+    });
+    svg.setAttribute('viewBox', `0 0 ${W} ${bottom + 10}`);
+    svg.innerHTML = out + heads + body;
+  }
+
+  // ---------------- frame chrome ----------------
+  frames.forEach((f, i) => {
+    f.id = f.id || `frame-${i}`;
+    f.style.width = f.dataset.w + 'px';
+    const label = document.createElement('div');
+    label.className = 'frame-label';
+    label.textContent = f.dataset.name;
+    f.prepend(label);
+    ['tl', 'tr', 'bl', 'br'].forEach((p) => {
+      const h = document.createElement('span');
+      h.className = `handle ${p}`;
+      f.append(h);
+    });
+    const badge = document.createElement('div');
+    badge.className = 'size-badge';
+    f.append(badge);
+  });
+
+  // ---------------- layout ----------------
+  function layout() {
+    const rows = new Map();
+    frames.forEach((f) => {
+      const r = +f.dataset.row;
+      if (!rows.has(r)) rows.set(r, []);
+      rows.get(r).push(f);
+    });
+    let y = 0, maxX = 0;
+    [...rows.keys()].sort((a, b) => a - b).forEach((r) => {
+      let x = 0, h = 0;
+      rows.get(r).forEach((f) => {
+        f.style.left = x + 'px';
+        f.style.top = y + 'px';
+        x += f.offsetWidth + GAP_X;
+        h = Math.max(h, f.offsetHeight);
+      });
+      maxX = Math.max(maxX, x - GAP_X);
+      y += h + GAP_Y;
+    });
+    state.bounds = { x: 0, y: 0, w: maxX, h: y - GAP_Y };
+    frames.forEach((f) => {
+      f.querySelector('.size-badge').textContent = `${f.offsetWidth} × ${f.offsetHeight}`;
+    });
+    drawFlow();
+  }
+
+  const rectOf = (f) => ({ x: f.offsetLeft, y: f.offsetTop, w: f.offsetWidth, h: f.offsetHeight });
+
+  function drawFlow() {
+    const { w, h } = state.bounds;
+    flowSvg.setAttribute('width', w);
+    flowSvg.setAttribute('height', h);
+    let d = '';
+    for (let i = 0; i < frames.length - 1; i++) {
+      const a = rectOf(frames[i]), b = rectOf(frames[i + 1]);
+      if (frames[i].dataset.row === frames[i + 1].dataset.row) {
+        const x1 = a.x + a.w, y1 = a.y + 60, x2 = b.x, y2 = b.y + 60;
+        d += `<circle cx="${x1}" cy="${y1}" r="8"/>`;
+        d += `<path d="M${x1} ${y1}C${x1 + GAP_X / 2} ${y1} ${x2 - GAP_X / 2} ${y2} ${x2 - 14} ${y2}"/>`;
+        d += `<path d="M${x2 - 16} ${y2 - 10}L${x2} ${y2}L${x2 - 16} ${y2 + 10}"/>`;
+      } else {
+        const x1 = a.x + a.w / 2, y1 = a.y + a.h, x2 = b.x + b.w / 2, y2 = b.y;
+        const my = y2 - GAP_Y / 2;
+        d += `<circle cx="${x1}" cy="${y1}" r="8"/>`;
+        d += `<path d="M${x1} ${y1}C${x1} ${my} ${x2} ${my} ${x2} ${y2 - 14}"/>`;
+        d += `<path d="M${x2 - 10} ${y2 - 16}L${x2} ${y2}L${x2 + 10} ${y2 - 16}"/>`;
+      }
+    }
+    flowSvg.innerHTML = d;
+  }
+
+  // ---------------- viewport ----------------
+  function apply(animate) {
+    world.classList.toggle('animate', !!animate);
+    world.style.transform = `translate(${state.x}px, ${state.y}px) scale(${state.z})`;
+    world.style.setProperty('--inv', 1 / state.z);
+    world.style.setProperty('--z', state.z);
+    zoomLabel.textContent = Math.round(state.z * 100) + '%';
+    const g = 24 * state.z;
+    canvas.classList.toggle('no-grid', state.z < 0.35);
+    canvas.style.backgroundSize = `${g}px ${g}px`;
+    canvas.style.backgroundPosition = `${state.x}px ${state.y}px`;
+    if (state.selected) updateInspectorPosition();
+  }
+
+  function zoomAt(cx, cy, nz, animate) {
+    nz = clampZ(nz);
+    const wx = (cx - state.x) / state.z, wy = (cy - state.y) / state.z;
+    state.z = nz;
+    state.x = cx - wx * nz;
+    state.y = cy - wy * nz;
+    apply(animate);
+  }
+
+  function zoomCenter(factor) {
+    zoomAt(canvas.clientWidth / 2, canvas.clientHeight / 2, state.z * factor, true);
+  }
+
+  // Fit a rect. Tall rects are fitted to width and aligned to the top so that text stays readable.
+  function fitRect(r, { pad = 64, maxZ = 1, readable = false, animate = true } = {}) {
+    const cw = canvas.clientWidth, ch = canvas.clientHeight;
+    const zw = (cw - pad * 2) / r.w, zh = (ch - pad * 2) / r.h;
+    let z = clampZ(Math.min(zw, zh, maxZ));
+    if (readable && zh < zw && zh < 0.6) z = clampZ(Math.min(zw, maxZ));
+    state.z = z;
+    state.x = (cw - r.w * z) / 2 - r.x * z;
+    state.y = r.h * z > ch - pad * 2 ? pad - r.y * z : (ch - r.h * z) / 2 - r.y * z;
+    apply(animate);
+  }
+
+  const fitAll = (animate = true) => fitRect(state.bounds, { pad: 48, animate });
+  const zoomToFrame = (f, animate = true) => fitRect(rectOf(f), { readable: true, animate });
+
+  // ---------------- selection & inspector ----------------
+  const layerList = $('#layers');
+  $('#layer-count').textContent = `${frames.length} フレーム`;
+  const frameIcon = '<svg viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.3"><path d="M3.5 1v10M8.5 1v10M1 3.5h10M1 8.5h10"/></svg>';
+  frames.forEach((f) => {
+    const b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'layer-item';
+    b.dataset.target = f.id;
+    b.innerHTML = `${frameIcon}<span>${esc(f.dataset.name)}</span><span class="layer-kind">${esc(f.dataset.kind)}</span>`;
+    b.addEventListener('click', () => { select(f); zoomToFrame(f); });
+    layerList.append(b);
+  });
+
+  function select(f) {
+    if (state.selected === f) return;
+    state.selected?.classList.remove('selected');
+    state.selected = f;
+    f?.classList.add('selected');
+    layerList.querySelectorAll('.layer-item').forEach((b) => {
+      b.setAttribute('aria-current', f && b.dataset.target === f.id ? 'true' : 'false');
+    });
+    renderInspector();
+  }
+
+  function renderInspector() {
+    const f = state.selected;
+    if (state.mode === 'prototype') {
+      inspector.innerHTML = `
+        <div class="panel-section"><div class="panel-heading"><span>フロー</span></div>
+          <div class="props">
+            <div class="flow-start"><svg viewBox="0 0 24 24" fill="currentColor"><path d="M7 4.5v15l12-7.5z"/></svg><span>開始点: <strong>${esc(frames[0].dataset.name)}</strong></span></div>
+            <p class="prop-text">青い矢印は読む順番。プレゼンテーションでは、この順にフレームを表示する。</p>
+          </div></div>
+        <div class="panel-section"><div class="props"><button class="panel-btn" type="button" id="insp-present">▶ プレゼンテーションを開始</button></div></div>`;
+      $('#insp-present').addEventListener('click', () => startPresent(f ? frames.indexOf(f) : 0));
+      return;
+    }
+    if (!f) {
+      inspector.innerHTML = `
+        <div class="panel-section"><div class="panel-heading"><span>ページ</span></div>
+          <div class="props"><p class="prop-text">${frames.length} 個のフレームで構成した設計書。左のレイヤーを選ぶか、フレーム名のラベルをダブルクリックすると、そのフレームへズームする。</p></div></div>
+        <div class="panel-section"><div class="panel-heading"><span>ショートカット</span></div>
+          <div class="props"><ul class="shortcut-list">
+            <li><span>移動 / ハンド</span><span><kbd>V</kbd> <kbd>H</kbd></span></li>
+            <li><span>一時的にハンド</span><span><kbd>Space</kbd></span></li>
+            <li><span>ズーム</span><span><kbd>⌘/Ctrl</kbd>+ホイール</span></li>
+            <li><span>拡大 / 縮小</span><span><kbd>+</kbd> <kbd>-</kbd></span></li>
+            <li><span>全体を表示</span><span><kbd>Shift</kbd>+<kbd>1</kbd></span></li>
+            <li><span>選択範囲へズーム</span><span><kbd>Shift</kbd>+<kbd>2</kbd></span></li>
+            <li><span>100%</span><span><kbd>Shift</kbd>+<kbd>0</kbd></span></li>
+            <li><span>前 / 次のフレーム</span><span><kbd>←</kbd> <kbd>→</kbd></span></li>
+          </ul></div></div>`;
+      return;
+    }
+    const files = (f.dataset.files || '').split('\n').map((s) => s.trim()).filter(Boolean);
+    inspector.innerHTML = `
+      <div class="panel-section"><div class="props">
+        <p class="prop-name">${esc(f.dataset.name)}</p>
+        <p class="prop-kind">フレーム · ${esc(f.dataset.kind)}</p>
+      </div></div>
+      <div class="panel-section"><div class="panel-heading"><span>フレーム</span></div>
+        <div class="props prop-grid">
+          <div class="prop"><span>X</span><span id="p-x"></span></div>
+          <div class="prop"><span>Y</span><span id="p-y"></span></div>
+          <div class="prop"><span>W</span><span id="p-w"></span></div>
+          <div class="prop"><span>H</span><span id="p-h"></span></div>
+        </div></div>
+      <div class="panel-section"><div class="panel-heading"><span>概要</span></div>
+        <div class="props"><p class="prop-text">${esc(f.dataset.summary || '')}</p></div></div>
+      ${files.length ? `<div class="panel-section"><div class="panel-heading"><span>関連ファイル</span><span class="muted">${files.length}</span></div>
+        <div class="props"><ul class="file-list">${files.map((s) => `<li><code>${esc(s)}</code></li>`).join('')}</ul></div></div>` : ''}
+      <div class="panel-section"><div class="props"><button class="panel-btn" type="button" id="insp-zoom">このフレームへズーム</button></div></div>`;
+    $('#insp-zoom').addEventListener('click', () => zoomToFrame(f));
+    updateInspectorPosition();
+  }
+
+  function updateInspectorPosition() {
+    const f = state.selected;
+    const px = $('#p-x');
+    if (!f || !px) return;
+    const r = rectOf(f);
+    px.textContent = r.x;
+    $('#p-y').textContent = r.y;
+    $('#p-w').textContent = r.w;
+    $('#p-h').textContent = r.h;
+  }
+
+  // ---------------- tools ----------------
+  function setTool(t) {
+    state.tool = t;
+    $('#tool-move').setAttribute('aria-pressed', t === 'move');
+    $('#tool-hand').setAttribute('aria-pressed', t === 'hand');
+    updateCursor();
+  }
+  const updateCursor = () => canvas.classList.toggle('grab', state.tool === 'hand' || state.space);
+  $('#tool-move').addEventListener('click', () => setTool('move'));
+  $('#tool-hand').addEventListener('click', () => setTool('hand'));
+
+  function setMode(m) {
+    state.mode = m;
+    document.body.classList.toggle('mode-prototype', m === 'prototype');
+    document.body.classList.toggle('mode-design', m === 'design');
+    $('#tab-design').setAttribute('aria-selected', m === 'design');
+    $('#tab-proto').setAttribute('aria-selected', m === 'prototype');
+    renderInspector();
+  }
+  $('#tab-design').addEventListener('click', () => setMode('design'));
+  $('#tab-proto').addEventListener('click', () => setMode('prototype'));
+
+  // ---------------- pointer: pan & select ----------------
+  let pan = null;
+  canvas.addEventListener('pointerdown', (e) => {
+    if (state.presenting && e.button === 0 && !e.target.closest('.frame')) return;
+    const label = e.target.closest('.frame-label');
+    const frame = e.target.closest('.frame');
+    const handPan = state.tool === 'hand' || state.space || e.button === 1;
+    if (!handPan && label) { select(label.parentElement); e.preventDefault(); return; }
+    if (!handPan && frame) { if (!state.presenting) select(frame); return; }
+    if (e.button !== 0 && e.button !== 1) return;
+    pan = { id: e.pointerId, sx: e.clientX, sy: e.clientY, x: state.x, y: state.y, moved: false, empty: !frame };
+    canvas.setPointerCapture(e.pointerId);
+    canvas.classList.add('grabbing');
+    e.preventDefault();
+  });
+  canvas.addEventListener('pointermove', (e) => {
+    if (!pan || e.pointerId !== pan.id) return;
+    const dx = e.clientX - pan.sx, dy = e.clientY - pan.sy;
+    if (Math.abs(dx) + Math.abs(dy) > 3) pan.moved = true;
+    state.x = pan.x + dx;
+    state.y = pan.y + dy;
+    apply(false);
+  });
+  const endPan = (e) => {
+    if (!pan || e.pointerId !== pan.id) return;
+    if (!pan.moved && pan.empty && state.tool === 'move' && !state.space && !state.presenting) select(null);
+    canvas.classList.remove('grabbing');
+    pan = null;
+  };
+  canvas.addEventListener('pointerup', endPan);
+  canvas.addEventListener('pointercancel', endPan);
+
+  canvas.addEventListener('dblclick', (e) => {
+    const label = e.target.closest('.frame-label');
+    if (label) zoomToFrame(label.parentElement);
+  });
+
+  canvas.addEventListener('wheel', (e) => {
+    e.preventDefault();
+    const unit = e.deltaMode === 1 ? 16 : e.deltaMode === 2 ? canvas.clientHeight : 1;
+    const dx = e.deltaX * unit, dy = e.deltaY * unit;
+    const r = canvas.getBoundingClientRect();
+    if (e.ctrlKey || e.metaKey) {
+      zoomAt(e.clientX - r.left, e.clientY - r.top, state.z * Math.exp(-dy * 0.01), false);
+    } else if (e.shiftKey && !dx) {
+      state.x -= dy;
+      apply(false);
+    } else {
+      state.x -= dx;
+      state.y -= dy;
+      apply(false);
+    }
+  }, { passive: false });
+
+  $('#zoom-in').addEventListener('click', () => zoomCenter(1.25));
+  $('#zoom-out').addEventListener('click', () => zoomCenter(0.8));
+  zoomLabel.addEventListener('click', () => fitAll());
+
+  // ---------------- presentation ----------------
+  const hudName = $('#hud-name');
+  function showPresentFrame(i) {
+    state.presentIndex = (i + frames.length) % frames.length;
+    frames.forEach((f, j) => f.classList.toggle('current', j === state.presentIndex));
+    const f = frames[state.presentIndex];
+    hudName.textContent = `${state.presentIndex + 1} / ${frames.length} · ${f.dataset.name}`;
+    zoomToFrame(f);
+  }
+  function startPresent(i = 0) {
+    state.presenting = true;
+    document.body.classList.add('presenting');
+    requestAnimationFrame(() => showPresentFrame(i));
+  }
+  function stopPresent() {
+    state.presenting = false;
+    document.body.classList.remove('presenting');
+    frames.forEach((f) => f.classList.remove('current'));
+    const f = frames[state.presentIndex];
+    requestAnimationFrame(() => { select(f); zoomToFrame(f, false); });
+  }
+  $('#btn-present').addEventListener('click', () => startPresent(state.selected ? frames.indexOf(state.selected) : 0));
+  $('#hud-prev').addEventListener('click', () => showPresentFrame(state.presentIndex - 1));
+  $('#hud-next').addEventListener('click', () => showPresentFrame(state.presentIndex + 1));
+  $('#hud-exit').addEventListener('click', stopPresent);
+
+  // ---------------- keyboard ----------------
+  window.addEventListener('keydown', (e) => {
+    if (e.target.closest && e.target.closest('summary')) return;
+    if (state.presenting) {
+      if (e.key === 'Escape') stopPresent();
+      else if (e.key === 'ArrowRight' || e.key === 'PageDown') showPresentFrame(state.presentIndex + 1);
+      else if (e.key === 'ArrowLeft' || e.key === 'PageUp') showPresentFrame(state.presentIndex - 1);
+      else return;
+      e.preventDefault();
+      return;
+    }
+    if (e.code === 'Space' && !e.repeat) { state.space = true; updateCursor(); e.preventDefault(); return; }
+    if (e.metaKey || e.ctrlKey || e.altKey) {
+      if (e.key === '=' || e.key === '+') { zoomCenter(1.25); e.preventDefault(); }
+      else if (e.key === '-') { zoomCenter(0.8); e.preventDefault(); }
+      return;
+    }
+    if (e.shiftKey && e.code === 'Digit1') fitAll();
+    else if (e.shiftKey && e.code === 'Digit2') { if (state.selected) zoomToFrame(state.selected); }
+    else if (e.shiftKey && e.code === 'Digit0') zoomCenter(1 / state.z);
+    else if (e.key === '+' || e.key === '=') zoomCenter(1.25);
+    else if (e.key === '-') zoomCenter(0.8);
+    else if (e.key === 'v' || e.key === 'V') setTool('move');
+    else if (e.key === 'h' || e.key === 'H') setTool('hand');
+    else if (e.key === 'Escape') select(null);
+    else if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+      const cur = state.selected ? frames.indexOf(state.selected) : -1;
+      const next = frames[(cur + (e.key === 'ArrowRight' ? 1 : -1) + frames.length) % frames.length];
+      select(next);
+      zoomToFrame(next);
+    } else return;
+    e.preventDefault();
+  });
+  window.addEventListener('keyup', (e) => {
+    if (e.code === 'Space') { state.space = false; updateCursor(); }
+  });
+
+  window.addEventListener('resize', () => {
+    if (state.presenting) zoomToFrame(frames[state.presentIndex], false);
+  });
+
+  // ---------------- init ----------------
+  renderSequence($('#seq'));
+  layout();
+  renderInspector();
+  fitAll(false);
+  setTimeout(() => $('#toast').classList.add('hide'), 6000);
+})();
+</script>
+</body>
+</html>

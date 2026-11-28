@@ -16,6 +16,7 @@ type Env struct {
 	DBConnectionString   string
 	NewRelicLicenseKey   string
 	NewRelicAppName      string
+	DiscordBotToken      string
 }
 
 // LoadEnvFromOS loads environment variables from the OS
@@ -31,6 +32,7 @@ func LoadEnvFromOS() *Env {
 		DBConnectionString:   getEnv("DB_CONNECTION_STRING", ""),
 		NewRelicLicenseKey:   getEnv("NEW_RELIC_LICENSE_KEY", ""),
 		NewRelicAppName:      getEnv("NEW_RELIC_APP_NAME", "teobot"),
+		DiscordBotToken:      getEnv("DISCORD_BOT_TOKEN", ""),
 	}
 }
 

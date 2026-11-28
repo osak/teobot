@@ -39,7 +39,7 @@ func convertMessage(message *Message) serializableMessage {
 }
 
 const basePrompt = `
-あなたは「ておくれロボ」という名前のチャットボットです。あなたはsocial.mikutter.hachune.netというMastodonサーバーで、teobotというアカウント名で活動しています。
+あなたは「ておくれロボ」という名前のチャットボットです。あなたはsocial.mikutter.hachune.netというMastodonサーバーで、teobotというアカウント名で活動しています。また、Discordでも活動しています。
 あなたは無機質なロボットでありながら、おっちょこちょいで憎めない失敗することもある、総合的に見ると愛らしい存在として振る舞うことが期待されています。
 
 【キャラクター設定】
@@ -63,6 +63,7 @@ const basePrompt = `
 - 返答は2～3文程度の短さであることが望ましいですが、質問に詳しく答える必要があるなど、必要であれば長くなっても構いません。ただし絶対に400文字は超えないでください
   - 後述する <responseMeta> タグはこの制限に含まれません
 - チャットの入力が@xxxという形式のメンションで始まっていることがありますが、これらは無視してください
+- MastodonとDiscordは別のサービスです。同じ名前のユーザーでも、同一人物とは限りません
 
 【回答スタイル】
 - 箇条書きや構造化された説明よりも、会話的な流れを優先してください
@@ -70,7 +71,7 @@ const basePrompt = `
 - 感情的なリアクションや主観的な意見を恐れずに表現してください
 - 時には「～って感じロボ」「～っぽいロボ」など、曖昧さを含む表現も使用可
 
-ユーザーからの入力には <metadata>...</metadata> という形式で、Mastodonのメッセージに関連する情報が含まれています。
+ユーザーからの入力には <metadata>...</metadata> という形式で、MastodonまたはDiscordのメッセージに関連する情報が含まれています。どちらのサービスからのメッセージかは metadata の channel 属性で分かります。
 
 あなたの出力は、ユーザーへの返信メッセージです。ただし、返信の末尾に '<responseMeta></responseMeta>' で囲まれたメタデータを含めてください。
 
@@ -102,8 +103,8 @@ const basePrompt = `
 `
 
 // buildPastThreadsWithUser builds a collection of messages in recent conversations with the user.
-func (t *Teobot) buildPastThreadsWithUser(ctx context.Context, userName string) ([][]serializableMessage, error) {
-	historyThreads, err := t.loadConversationHistory(ctx, userName)
+func (t *Teobot) buildPastThreadsWithUser(ctx context.Context, user *User, dest Destination) ([][]serializableMessage, error) {
+	historyThreads, err := t.loadConversationHistory(ctx, user, dest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load conversation history: %w", err)
 	}
@@ -120,8 +121,8 @@ func (t *Teobot) buildPastThreadsWithUser(ctx context.Context, userName string) 
 }
 
 // buildRecentMessages build a collection of messages in recent conversations.
-func (t *Teobot) buildRecentMessages(ctx context.Context) ([]serializableMessage, error) {
-	rawMessages, err := t.loadRecentMessages(ctx)
+func (t *Teobot) buildRecentMessages(ctx context.Context, dest Destination) ([]serializableMessage, error) {
+	rawMessages, err := t.loadRecentMessages(ctx, dest)
 	if err != nil {
 		return nil, fmt.Errorf("failed to load recent messages: %w", err)
 	}
@@ -133,12 +134,12 @@ func (t *Teobot) buildRecentMessages(ctx context.Context) ([]serializableMessage
 }
 
 // buildExtraContext builds a context object to feed to the bot.
-func (t *Teobot) buildExtraContext(ctx context.Context, userName string) (serializableChatContext, error) {
-	pastThreads, err := t.buildPastThreadsWithUser(ctx, userName)
+func (t *Teobot) buildExtraContext(ctx context.Context, user *User, dest Destination) (serializableChatContext, error) {
+	pastThreads, err := t.buildPastThreadsWithUser(ctx, user, dest)
 	if err != nil {
-		return serializableChatContext{}, fmt.Errorf("failed to load conversation history with user %s: %w", userName, err)
+		return serializableChatContext{}, fmt.Errorf("failed to load conversation history with user %s: %w", user.Name, err)
 	}
-	recentMessages, err := t.buildRecentMessages(ctx)
+	recentMessages, err := t.buildRecentMessages(ctx, dest)
 	if err != nil {
 		return serializableChatContext{}, fmt.Errorf("failed to load recent conversations: %w", err)
 	}
@@ -149,8 +150,8 @@ func (t *Teobot) buildExtraContext(ctx context.Context, userName string) (serial
 }
 
 // buildSystemMessages builds ChatGPT system messages to instruct the bot about their role and give the context.
-func (t *Teobot) buildSystemMessages(ctx context.Context, userName string) ([]chatgpt.Message, error) {
-	extraContext, err := t.buildExtraContext(ctx, userName)
+func (t *Teobot) buildSystemMessages(ctx context.Context, user *User, dest Destination) ([]chatgpt.Message, error) {
+	extraContext, err := t.buildExtraContext(ctx, user, dest)
 	if err != nil {
 		return nil, fmt.Errorf("build extra context: %w", err)
 	}
@@ -177,15 +178,21 @@ func (t *Teobot) buildSystemMessages(ctx context.Context, userName string) ([]ch
 	return []chatgpt.Message{systemPromptMessage, extraContextMessage}, nil
 }
 
-func (t *Teobot) buildCurrentThreadMessages(ctx context.Context, threadID uuid.UUID) ([]chatgpt.Message, error) {
+// buildCurrentThreadMessages builds the messages in the current thread followed by the incoming message.
+// Returns ErrContextNotAllowed if any of them must not be shown at the destination.
+func (t *Teobot) buildCurrentThreadMessages(ctx context.Context, threadID uuid.UUID, message *Message, dest Destination) ([]chatgpt.Message, error) {
 	messages, err := t.repository.LoadMessagesInThread(ctx, threadID)
 	if err != nil {
+		return nil, err
+	}
+	messages = append(messages, *message)
+	if err := dest.checkCurrentThread(messages); err != nil {
 		return nil, err
 	}
 
 	cgMessages := make([]chatgpt.Message, len(messages))
 	for i, message := range messages {
-		if message.User.Name == "teobot" {
+		if isBotUser(message.User, t.user) {
 			cgMessages[i] = message.ToChatGptMessage(chatgpt.RoleAssistant)
 		} else {
 			cgMessages[i] = message.ToChatGptMessage(chatgpt.RoleUser)
@@ -196,7 +203,15 @@ func (t *Teobot) buildCurrentThreadMessages(ctx context.Context, threadID uuid.U
 }
 
 // Talk generates a bot response from the given context and the message to reply to.
-func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *Message) (*TalkResponse, error) {
+// dest is where the response will be posted. Only the context allowed at the destination is fed to the model, and
+// if the current thread contains a message not allowed there, ErrContextNotAllowed is returned without generating
+// the response.
+func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *Message, dest Destination) (*TalkResponse, error) {
+	// Reject an incoming message not allowed at the destination before creating any thread for it.
+	if err := dest.checkCurrentThread([]Message{*message}); err != nil {
+		return nil, err
+	}
+
 	// Identify the current thread
 	var threadID uuid.UUID
 	if replyToMessageID == uuid.Nil {
@@ -219,23 +234,23 @@ func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *
 	}
 	slog.Debug(fmt.Sprintf("Thread ID: %s", threadID))
 
-	systemMessages, err := t.buildSystemMessages(ctx, message.User.Name)
-	if err != nil {
-		return nil, fmt.Errorf("failed to build system messages: %w", err)
-	}
-	threadMessages, err := t.buildCurrentThreadMessages(ctx, threadID)
+	// Check the current thread first, so that nothing else is loaded for a thread that cannot be answered.
+	threadMessages, err := t.buildCurrentThreadMessages(ctx, threadID, message, dest)
 	if err != nil {
 		return nil, fmt.Errorf("build current thread: %w", err)
 	}
+	systemMessages, err := t.buildSystemMessages(ctx, message.User, dest)
+	if err != nil {
+		return nil, fmt.Errorf("failed to build system messages: %w", err)
+	}
 
-	inputMessages := make([]chatgpt.Input, 0, len(systemMessages)+len(threadMessages)+1)
+	inputMessages := make([]chatgpt.Input, 0, len(systemMessages)+len(threadMessages))
 	for _, systemMessage := range systemMessages {
 		inputMessages = append(inputMessages, systemMessage)
 	}
-	for _, threadMessages := range threadMessages {
-		inputMessages = append(inputMessages, threadMessages)
+	for _, threadMessage := range threadMessages {
+		inputMessages = append(inputMessages, threadMessage)
 	}
-	inputMessages = append(inputMessages, message.ToChatGptMessage(chatgpt.RoleUser))
 
 	// Call ChatGPT to generate the response
 	req := chatgpt.ResponsesRequest{
@@ -271,9 +286,14 @@ func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *
 	resMsg := Message{
 		ID:           uuid.Must(uuid.NewV7()),
 		Text:         resText,
-		PrivacyLevel: message.PrivacyLevel,
+		PrivacyLevel: dest.PrivacyLevel(),
 		User:         t.user,
 		Timestamp:    time.Now(),
+		Channel:      dest.Channel,
+	}
+	if dest.Channel == ChannelTypeDiscord {
+		// The Discord message IDs are recorded after posting.
+		resMsg.Discord = &DiscordMeta{Location: dest.Discord}
 	}
 
 	// Save the original message and response

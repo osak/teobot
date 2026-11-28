@@ -1,7 +1,7 @@
 -- name: CreateChatgptMessage :one
 INSERT INTO chatgpt_messages (
-    id, message_type, json_body, user_name, mastodon_status_id, timestamp, privacy_level
-) VALUES ($1, $2, $3, $4, $5, $6, $7)
+    id, message_type, json_body, user_name, mastodon_status_id, timestamp, privacy_level, user_id, channel_type
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 RETURNING *;
 
 -- name: FindChatgptMessageByMastodonStatusId :one
@@ -41,13 +41,14 @@ WHERE chatgpt_threads_rel.thread_id = $1
   AND message_type != 'pseudo_message'
 ORDER BY chatgpt_threads_rel.sequence_num;
 
--- name: GetRecentFullChatgptMessages :many
+-- name: GetRecentFullChatgptMessagesBefore :many
 SELECT *
 FROM chatgpt_messages
 WHERE message_type != 'pseudo_message'
-AND privacy_level != 'private'
-ORDER BY timestamp DESC
-LIMIT $1;
+AND timestamp IS NOT NULL
+AND (timestamp, id) < (sqlc.arg(before_timestamp)::timestamptz, sqlc.arg(before_id)::uuid)
+ORDER BY timestamp DESC, id DESC
+LIMIT sqlc.arg(max_rows);
 
 -- name: CreateChatgptThreadRel :exec
 INSERT INTO chatgpt_threads_rel (
@@ -72,6 +73,18 @@ WHERE chatgpt_message_id IN (
     SELECT id
     FROM chatgpt_messages
     WHERE user_name = $1
+    AND message_type != 'pseudo_message'
+    ORDER BY timestamp DESC
+    LIMIT $2
+);
+
+-- name: GetRecentThreadIdsByUserId :many
+SELECT DISTINCT thread_id
+FROM chatgpt_threads_rel
+WHERE chatgpt_message_id IN (
+    SELECT id
+    FROM chatgpt_messages
+    WHERE user_id = $1
     AND message_type != 'pseudo_message'
     ORDER BY timestamp DESC
     LIMIT $2
@@ -118,3 +131,77 @@ FROM chatgpt_message_image_rel AS rel
 INNER JOIN images ON rel.image_id = images.id
 WHERE rel.chatgpt_message_id = ANY($1 :: UUID[])
 ORDER BY rel.chatgpt_message_id, rel.position;
+
+-- name: GetUserById :one
+SELECT *
+FROM users
+WHERE id = $1;
+
+-- name: CreateDiscordUserMapping :exec
+INSERT INTO discord_user_mappings (discord_user_id, user_id)
+VALUES($1, $2);
+
+-- name: GetUserByDiscordUserId :one
+SELECT users.*
+FROM users
+INNER JOIN discord_user_mappings ON users.id = discord_user_mappings.user_id
+WHERE discord_user_mappings.discord_user_id = $1;
+
+-- name: ListMastodonUserMappingsByUserId :many
+SELECT *
+FROM mastodon_user_mappings
+WHERE user_id = $1
+ORDER BY created_at;
+
+-- name: ListDiscordUserMappingsByUserId :many
+SELECT *
+FROM discord_user_mappings
+WHERE user_id = $1
+ORDER BY created_at;
+
+-- name: CountChatgptMessagesByUserId :one
+SELECT COUNT(*)
+FROM chatgpt_messages
+WHERE user_id = $1;
+
+-- name: ReassignMastodonUserMappings :execrows
+UPDATE mastodon_user_mappings SET user_id = @to_user_id
+WHERE user_id = @from_user_id;
+
+-- name: ReassignDiscordUserMappings :execrows
+UPDATE discord_user_mappings SET user_id = @to_user_id
+WHERE user_id = @from_user_id;
+
+-- name: ReassignChatgptMessagesUser :execrows
+UPDATE chatgpt_messages SET user_id = @to_user_id
+WHERE user_id = @from_user_id;
+
+-- name: DeleteUser :exec
+DELETE FROM users
+WHERE id = $1;
+
+-- name: CreateDiscordMessageMapping :exec
+INSERT INTO discord_message_mappings (discord_message_id, discord_channel_id, chatgpt_message_id)
+VALUES($1, $2, $3)
+ON CONFLICT (discord_message_id) DO NOTHING;
+
+-- name: FindChatgptMessageByDiscordMessageId :one
+SELECT chatgpt_messages.*
+FROM chatgpt_messages
+INNER JOIN discord_message_mappings AS dmm ON chatgpt_messages.id = dmm.chatgpt_message_id
+WHERE dmm.discord_message_id = $1;
+
+-- name: CreateDiscordMessageLocation :exec
+INSERT INTO discord_message_locations (chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility)
+VALUES($1, $2, $3, $4, $5)
+ON CONFLICT (chatgpt_message_id) DO NOTHING;
+
+-- name: GetDiscordMessageLocation :one
+SELECT *
+FROM discord_message_locations
+WHERE chatgpt_message_id = $1;
+
+-- name: GetDiscordMessageLocationsByMessageIds :many
+SELECT *
+FROM discord_message_locations
+WHERE chatgpt_message_id = ANY(sqlc.arg(message_ids)::uuid[]);

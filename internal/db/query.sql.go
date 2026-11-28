@@ -12,6 +12,19 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const countChatgptMessagesByUserId = `-- name: CountChatgptMessagesByUserId :one
+SELECT COUNT(*)
+FROM chatgpt_messages
+WHERE user_id = $1
+`
+
+func (q *Queries) CountChatgptMessagesByUserId(ctx context.Context, userID pgtype.UUID) (int64, error) {
+	row := q.db.QueryRow(ctx, countChatgptMessagesByUserId, userID)
+	var count int64
+	err := row.Scan(&count)
+	return count, err
+}
+
 const createChatGptMessageImageRel = `-- name: CreateChatGptMessageImageRel :exec
 INSERT INTO chatgpt_message_image_rel (chatgpt_message_id, image_id, position)
 VALUES($1, $2, $3)
@@ -30,9 +43,9 @@ func (q *Queries) CreateChatGptMessageImageRel(ctx context.Context, arg CreateCh
 
 const createChatgptMessage = `-- name: CreateChatgptMessage :one
 INSERT INTO chatgpt_messages (
-    id, message_type, json_body, user_name, mastodon_status_id, timestamp, privacy_level
-) VALUES ($1, $2, $3, $4, $5, $6, $7)
-RETURNING id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id
+    id, message_type, json_body, user_name, mastodon_status_id, timestamp, privacy_level, user_id, channel_type
+) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
+RETURNING id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id, channel_type
 `
 
 type CreateChatgptMessageParams struct {
@@ -43,6 +56,8 @@ type CreateChatgptMessageParams struct {
 	MastodonStatusID pgtype.Text
 	Timestamp        pgtype.Timestamptz
 	PrivacyLevel     pgtype.Text
+	UserID           pgtype.UUID
+	ChannelType      string
 }
 
 func (q *Queries) CreateChatgptMessage(ctx context.Context, arg CreateChatgptMessageParams) (ChatgptMessage, error) {
@@ -54,6 +69,8 @@ func (q *Queries) CreateChatgptMessage(ctx context.Context, arg CreateChatgptMes
 		arg.MastodonStatusID,
 		arg.Timestamp,
 		arg.PrivacyLevel,
+		arg.UserID,
+		arg.ChannelType,
 	)
 	var i ChatgptMessage
 	err := row.Scan(
@@ -67,6 +84,7 @@ func (q *Queries) CreateChatgptMessage(ctx context.Context, arg CreateChatgptMes
 		&i.Timestamp,
 		&i.PrivacyLevel,
 		&i.UserID,
+		&i.ChannelType,
 	)
 	return i, err
 }
@@ -97,6 +115,63 @@ type CreateChatgptThreadRelParams struct {
 
 func (q *Queries) CreateChatgptThreadRel(ctx context.Context, arg CreateChatgptThreadRelParams) error {
 	_, err := q.db.Exec(ctx, createChatgptThreadRel, arg.ThreadID, arg.ChatgptMessageID, arg.SequenceNum)
+	return err
+}
+
+const createDiscordMessageLocation = `-- name: CreateDiscordMessageLocation :exec
+INSERT INTO discord_message_locations (chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility)
+VALUES($1, $2, $3, $4, $5)
+ON CONFLICT (chatgpt_message_id) DO NOTHING
+`
+
+type CreateDiscordMessageLocationParams struct {
+	ChatgptMessageID uuid.UUID
+	GuildID          pgtype.Text
+	ChannelID        string
+	ScopeChannelID   string
+	Visibility       string
+}
+
+func (q *Queries) CreateDiscordMessageLocation(ctx context.Context, arg CreateDiscordMessageLocationParams) error {
+	_, err := q.db.Exec(ctx, createDiscordMessageLocation,
+		arg.ChatgptMessageID,
+		arg.GuildID,
+		arg.ChannelID,
+		arg.ScopeChannelID,
+		arg.Visibility,
+	)
+	return err
+}
+
+const createDiscordMessageMapping = `-- name: CreateDiscordMessageMapping :exec
+INSERT INTO discord_message_mappings (discord_message_id, discord_channel_id, chatgpt_message_id)
+VALUES($1, $2, $3)
+ON CONFLICT (discord_message_id) DO NOTHING
+`
+
+type CreateDiscordMessageMappingParams struct {
+	DiscordMessageID string
+	DiscordChannelID string
+	ChatgptMessageID uuid.UUID
+}
+
+func (q *Queries) CreateDiscordMessageMapping(ctx context.Context, arg CreateDiscordMessageMappingParams) error {
+	_, err := q.db.Exec(ctx, createDiscordMessageMapping, arg.DiscordMessageID, arg.DiscordChannelID, arg.ChatgptMessageID)
+	return err
+}
+
+const createDiscordUserMapping = `-- name: CreateDiscordUserMapping :exec
+INSERT INTO discord_user_mappings (discord_user_id, user_id)
+VALUES($1, $2)
+`
+
+type CreateDiscordUserMappingParams struct {
+	DiscordUserID string
+	UserID        uuid.UUID
+}
+
+func (q *Queries) CreateDiscordUserMapping(ctx context.Context, arg CreateDiscordUserMappingParams) error {
+	_, err := q.db.Exec(ctx, createDiscordUserMapping, arg.DiscordUserID, arg.UserID)
 	return err
 }
 
@@ -145,8 +220,44 @@ func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
 	return err
 }
 
+const deleteUser = `-- name: DeleteUser :exec
+DELETE FROM users
+WHERE id = $1
+`
+
+func (q *Queries) DeleteUser(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteUser, id)
+	return err
+}
+
+const findChatgptMessageByDiscordMessageId = `-- name: FindChatgptMessageByDiscordMessageId :one
+SELECT chatgpt_messages.id, chatgpt_messages.message_type, chatgpt_messages.json_body, chatgpt_messages.user_name, chatgpt_messages.mastodon_status_id, chatgpt_messages.created_at, chatgpt_messages.updated_at, chatgpt_messages.timestamp, chatgpt_messages.privacy_level, chatgpt_messages.user_id, chatgpt_messages.channel_type
+FROM chatgpt_messages
+INNER JOIN discord_message_mappings AS dmm ON chatgpt_messages.id = dmm.chatgpt_message_id
+WHERE dmm.discord_message_id = $1
+`
+
+func (q *Queries) FindChatgptMessageByDiscordMessageId(ctx context.Context, discordMessageID string) (ChatgptMessage, error) {
+	row := q.db.QueryRow(ctx, findChatgptMessageByDiscordMessageId, discordMessageID)
+	var i ChatgptMessage
+	err := row.Scan(
+		&i.ID,
+		&i.MessageType,
+		&i.JsonBody,
+		&i.UserName,
+		&i.MastodonStatusID,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+		&i.Timestamp,
+		&i.PrivacyLevel,
+		&i.UserID,
+		&i.ChannelType,
+	)
+	return i, err
+}
+
 const findChatgptMessageByMastodonStatusId = `-- name: FindChatgptMessageByMastodonStatusId :one
-SELECT id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id
+SELECT id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id, channel_type
 FROM chatgpt_messages
 WHERE mastodon_status_id = $1
 `
@@ -165,6 +276,7 @@ func (q *Queries) FindChatgptMessageByMastodonStatusId(ctx context.Context, mast
 		&i.Timestamp,
 		&i.PrivacyLevel,
 		&i.UserID,
+		&i.ChannelType,
 	)
 	return i, err
 }
@@ -238,8 +350,63 @@ func (q *Queries) GetChatgptThreadRels(ctx context.Context, chatgptMessageID uui
 	return items, nil
 }
 
+const getDiscordMessageLocation = `-- name: GetDiscordMessageLocation :one
+SELECT chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility, created_at, updated_at
+FROM discord_message_locations
+WHERE chatgpt_message_id = $1
+`
+
+func (q *Queries) GetDiscordMessageLocation(ctx context.Context, chatgptMessageID uuid.UUID) (DiscordMessageLocation, error) {
+	row := q.db.QueryRow(ctx, getDiscordMessageLocation, chatgptMessageID)
+	var i DiscordMessageLocation
+	err := row.Scan(
+		&i.ChatgptMessageID,
+		&i.GuildID,
+		&i.ChannelID,
+		&i.ScopeChannelID,
+		&i.Visibility,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getDiscordMessageLocationsByMessageIds = `-- name: GetDiscordMessageLocationsByMessageIds :many
+SELECT chatgpt_message_id, guild_id, channel_id, scope_channel_id, visibility, created_at, updated_at
+FROM discord_message_locations
+WHERE chatgpt_message_id = ANY($1::uuid[])
+`
+
+func (q *Queries) GetDiscordMessageLocationsByMessageIds(ctx context.Context, messageIds []uuid.UUID) ([]DiscordMessageLocation, error) {
+	rows, err := q.db.Query(ctx, getDiscordMessageLocationsByMessageIds, messageIds)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DiscordMessageLocation
+	for rows.Next() {
+		var i DiscordMessageLocation
+		if err := rows.Scan(
+			&i.ChatgptMessageID,
+			&i.GuildID,
+			&i.ChannelID,
+			&i.ScopeChannelID,
+			&i.Visibility,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const getFullChatgptMessagesByThreadId = `-- name: GetFullChatgptMessagesByThreadId :many
-SELECT chatgpt_messages.id, chatgpt_messages.message_type, chatgpt_messages.json_body, chatgpt_messages.user_name, chatgpt_messages.mastodon_status_id, chatgpt_messages.created_at, chatgpt_messages.updated_at, chatgpt_messages.timestamp, chatgpt_messages.privacy_level, chatgpt_messages.user_id
+SELECT chatgpt_messages.id, chatgpt_messages.message_type, chatgpt_messages.json_body, chatgpt_messages.user_name, chatgpt_messages.mastodon_status_id, chatgpt_messages.created_at, chatgpt_messages.updated_at, chatgpt_messages.timestamp, chatgpt_messages.privacy_level, chatgpt_messages.user_id, chatgpt_messages.channel_type
 FROM chatgpt_messages
  INNER JOIN chatgpt_threads_rel ON chatgpt_messages.id = chatgpt_threads_rel.chatgpt_message_id
 WHERE chatgpt_threads_rel.thread_id = $1
@@ -267,6 +434,7 @@ func (q *Queries) GetFullChatgptMessagesByThreadId(ctx context.Context, threadID
 			&i.Timestamp,
 			&i.PrivacyLevel,
 			&i.UserID,
+			&i.ChannelType,
 		); err != nil {
 			return nil, err
 		}
@@ -406,17 +574,24 @@ func (q *Queries) GetRecentChatgptMessages(ctx context.Context, limit int32) ([]
 	return items, nil
 }
 
-const getRecentFullChatgptMessages = `-- name: GetRecentFullChatgptMessages :many
-SELECT id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id
+const getRecentFullChatgptMessagesBefore = `-- name: GetRecentFullChatgptMessagesBefore :many
+SELECT id, message_type, json_body, user_name, mastodon_status_id, created_at, updated_at, timestamp, privacy_level, user_id, channel_type
 FROM chatgpt_messages
 WHERE message_type != 'pseudo_message'
-AND privacy_level != 'private'
-ORDER BY timestamp DESC
-LIMIT $1
+AND timestamp IS NOT NULL
+AND (timestamp, id) < ($1::timestamptz, $2::uuid)
+ORDER BY timestamp DESC, id DESC
+LIMIT $3
 `
 
-func (q *Queries) GetRecentFullChatgptMessages(ctx context.Context, limit int32) ([]ChatgptMessage, error) {
-	rows, err := q.db.Query(ctx, getRecentFullChatgptMessages, limit)
+type GetRecentFullChatgptMessagesBeforeParams struct {
+	BeforeTimestamp pgtype.Timestamptz
+	BeforeID        uuid.UUID
+	MaxRows         int32
+}
+
+func (q *Queries) GetRecentFullChatgptMessagesBefore(ctx context.Context, arg GetRecentFullChatgptMessagesBeforeParams) ([]ChatgptMessage, error) {
+	rows, err := q.db.Query(ctx, getRecentFullChatgptMessagesBefore, arg.BeforeTimestamp, arg.BeforeID, arg.MaxRows)
 	if err != nil {
 		return nil, err
 	}
@@ -435,10 +610,49 @@ func (q *Queries) GetRecentFullChatgptMessages(ctx context.Context, limit int32)
 			&i.Timestamp,
 			&i.PrivacyLevel,
 			&i.UserID,
+			&i.ChannelType,
 		); err != nil {
 			return nil, err
 		}
 		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const getRecentThreadIdsByUserId = `-- name: GetRecentThreadIdsByUserId :many
+SELECT DISTINCT thread_id
+FROM chatgpt_threads_rel
+WHERE chatgpt_message_id IN (
+    SELECT id
+    FROM chatgpt_messages
+    WHERE user_id = $1
+    AND message_type != 'pseudo_message'
+    ORDER BY timestamp DESC
+    LIMIT $2
+)
+`
+
+type GetRecentThreadIdsByUserIdParams struct {
+	UserID pgtype.UUID
+	Limit  int32
+}
+
+func (q *Queries) GetRecentThreadIdsByUserId(ctx context.Context, arg GetRecentThreadIdsByUserIdParams) ([]uuid.UUID, error) {
+	rows, err := q.db.Query(ctx, getRecentThreadIdsByUserId, arg.UserID, arg.Limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []uuid.UUID
+	for rows.Next() {
+		var thread_id uuid.UUID
+		if err := rows.Scan(&thread_id); err != nil {
+			return nil, err
+		}
+		items = append(items, thread_id)
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
@@ -484,6 +698,43 @@ func (q *Queries) GetRecentThreadIdsByUserName(ctx context.Context, arg GetRecen
 	return items, nil
 }
 
+const getUserByDiscordUserId = `-- name: GetUserByDiscordUserId :one
+SELECT users.id, users.name, users.created_at, users.updated_at
+FROM users
+INNER JOIN discord_user_mappings ON users.id = discord_user_mappings.user_id
+WHERE discord_user_mappings.discord_user_id = $1
+`
+
+func (q *Queries) GetUserByDiscordUserId(ctx context.Context, discordUserID string) (User, error) {
+	row := q.db.QueryRow(ctx, getUserByDiscordUserId, discordUserID)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
+const getUserById = `-- name: GetUserById :one
+SELECT id, name, created_at, updated_at
+FROM users
+WHERE id = $1
+`
+
+func (q *Queries) GetUserById(ctx context.Context, id uuid.UUID) (User, error) {
+	row := q.db.QueryRow(ctx, getUserById, id)
+	var i User
+	err := row.Scan(
+		&i.ID,
+		&i.Name,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const getUserByMastodonAccountId = `-- name: GetUserByMastodonAccountId :one
 SELECT users.id, users.name, users.created_at, users.updated_at
 FROM users
@@ -501,6 +752,124 @@ func (q *Queries) GetUserByMastodonAccountId(ctx context.Context, mastodonAccoun
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const listDiscordUserMappingsByUserId = `-- name: ListDiscordUserMappingsByUserId :many
+SELECT discord_user_id, user_id, created_at, updated_at
+FROM discord_user_mappings
+WHERE user_id = $1
+ORDER BY created_at
+`
+
+func (q *Queries) ListDiscordUserMappingsByUserId(ctx context.Context, userID uuid.UUID) ([]DiscordUserMapping, error) {
+	rows, err := q.db.Query(ctx, listDiscordUserMappingsByUserId, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []DiscordUserMapping
+	for rows.Next() {
+		var i DiscordUserMapping
+		if err := rows.Scan(
+			&i.DiscordUserID,
+			&i.UserID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const listMastodonUserMappingsByUserId = `-- name: ListMastodonUserMappingsByUserId :many
+SELECT mastodon_account_id, user_id, created_at, updated_at
+FROM mastodon_user_mappings
+WHERE user_id = $1
+ORDER BY created_at
+`
+
+func (q *Queries) ListMastodonUserMappingsByUserId(ctx context.Context, userID uuid.UUID) ([]MastodonUserMapping, error) {
+	rows, err := q.db.Query(ctx, listMastodonUserMappingsByUserId, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var items []MastodonUserMapping
+	for rows.Next() {
+		var i MastodonUserMapping
+		if err := rows.Scan(
+			&i.MastodonAccountID,
+			&i.UserID,
+			&i.CreatedAt,
+			&i.UpdatedAt,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
+const reassignChatgptMessagesUser = `-- name: ReassignChatgptMessagesUser :execrows
+UPDATE chatgpt_messages SET user_id = $1
+WHERE user_id = $2
+`
+
+type ReassignChatgptMessagesUserParams struct {
+	ToUserID   pgtype.UUID
+	FromUserID pgtype.UUID
+}
+
+func (q *Queries) ReassignChatgptMessagesUser(ctx context.Context, arg ReassignChatgptMessagesUserParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reassignChatgptMessagesUser, arg.ToUserID, arg.FromUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reassignDiscordUserMappings = `-- name: ReassignDiscordUserMappings :execrows
+UPDATE discord_user_mappings SET user_id = $1
+WHERE user_id = $2
+`
+
+type ReassignDiscordUserMappingsParams struct {
+	ToUserID   uuid.UUID
+	FromUserID uuid.UUID
+}
+
+func (q *Queries) ReassignDiscordUserMappings(ctx context.Context, arg ReassignDiscordUserMappingsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reassignDiscordUserMappings, arg.ToUserID, arg.FromUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
+const reassignMastodonUserMappings = `-- name: ReassignMastodonUserMappings :execrows
+UPDATE mastodon_user_mappings SET user_id = $1
+WHERE user_id = $2
+`
+
+type ReassignMastodonUserMappingsParams struct {
+	ToUserID   uuid.UUID
+	FromUserID uuid.UUID
+}
+
+func (q *Queries) ReassignMastodonUserMappings(ctx context.Context, arg ReassignMastodonUserMappingsParams) (int64, error) {
+	result, err := q.db.Exec(ctx, reassignMastodonUserMappings, arg.ToUserID, arg.FromUserID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const updateMastodonStatusId = `-- name: UpdateMastodonStatusId :exec

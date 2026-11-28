@@ -20,6 +20,7 @@ type ChatgptMessage struct {
 	Timestamp        pgtype.Timestamptz
 	PrivacyLevel     pgtype.Text
 	UserID           pgtype.UUID
+	ChannelType      string
 }
 
 type ChatgptMessageImageRel struct {
@@ -42,6 +43,31 @@ type ChatgptThreadsRel struct {
 	SequenceNum      int32
 	CreatedAt        pgtype.Timestamptz
 	UpdatedAt        pgtype.Timestamptz
+}
+
+type DiscordMessageLocation struct {
+	ChatgptMessageID uuid.UUID
+	GuildID          pgtype.Text
+	ChannelID        string
+	ScopeChannelID   string
+	Visibility       string
+	CreatedAt        pgtype.Timestamptz
+	UpdatedAt        pgtype.Timestamptz
+}
+
+type DiscordMessageMapping struct {
+	DiscordMessageID string
+	DiscordChannelID string
+	ChatgptMessageID uuid.UUID
+	CreatedAt        pgtype.Timestamptz
+	UpdatedAt        pgtype.Timestamptz
+}
+
+type DiscordUserMapping struct {
+	DiscordUserID string
+	UserID        uuid.UUID
+	CreatedAt     pgtype.Timestamptz
+	UpdatedAt     pgtype.Timestamptz
 }
 
 type Image struct {

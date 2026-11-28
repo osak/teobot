@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Discord 連携とプラットフォーム横断のユーザー識別 — 設計書</title>
+<link rel="stylesheet" href="https://cdn.jsdelivr.net/gh/osak/ai-doc-template@v0.3.0/assets/doc.css">
+<script>
+  window.DOC_CONFIG = {
+    highlight: { enable: true }
+  };
+</script>
+</head>
+
+<body>
+<a class="doc-skip-link" href="#main">本文へスキップ</a>
+
+<div class="doc-layout">
+
+  <aside class="doc-toc" id="doc-toc"></aside>
+
+  <div class="doc-main" id="main">
+
+    <header class="doc-header">
+      <p class="doc-eyebrow">設計書 / DESIGN DOC</p>
+      <h1>Discord 連携とプラットフォーム横断のユーザー識別</h1>
+      <p class="doc-subtitle">ておくれロボを Discord に接続する binding、プラットフォームごとに独立したユーザーを後から統合できるユーザーモデル、およびモデルに渡す文脈のアクセス制御の設計。</p>
+
+      <dl class="doc-meta">
+        <div><dt>作成日</dt><dd>2026-11-28</dd></div>
+        <div><dt>バージョン</dt><dd>1.1</dd></div>
+        <div><dt>対象 PR</dt><dd><a href="https://github.com/osak/teobot/pull/19">osak/teobot#19</a></dd></div>
+        <div><dt>対象読者</dt><dd>レビュアー / 保守担当</dd></div>
+        <div><dt>ステータス</dt><dd><span class="tag is-info is-light">レビュー中</span></dd></div>
+      </dl>
+    </header>
+
+    <article class="doc-body content">
+
+      <p class="lead">ておくれロボは、これまで Mastodon だけで動いていた。この変更で Discord でも会話できるようになる。Discord のアカウントは Mastodon のアカウントとは別のユーザーとして扱い、同一人物であることが分かった時点で運用者が手動で統合する。2 つのプラットフォームの会話が同じ文脈に混ざるため、応答の投稿先で見られない人がいる会話をモデルに渡さない仕組みも合わせて導入する。この文書では、その設計判断とデータモデル、処理の流れ、運用手順、残っているリスクをまとめる。</p>
+
+      <h2>概要</h2>
+
+      <p>この変更で決めたことは次のとおり。</p>
+      <ul>
+        <li>Discord では、DM、ボットへのメンション、ボットの発言への返信に応答する。</li>
+        <li>プラットフォームのアカウントは、それぞれプラットフォーム別の対応表でユーザーに結び付ける。Discord のアカウントには、初めて見た時点で専用のユーザーを作る。</li>
+        <li>「そのユーザーとの過去の会話」は、ユーザー名ではなくユーザー ID で検索する。統合したアカウントどうしは、これで履歴を共有する。</li>
+        <li>ユーザーの統合は、統合元の対応付けとメッセージを統合先へ付け替えてから、統合元を削除する。統合は運用者が CLI で明示的に行う。</li>
+        <li>モデルに渡す過去の会話は、応答の投稿先から見た公開範囲で選ぶ。Discord の会話は同じサーバーの外へ、非公開チャンネルの会話はそのチャンネルの外へ持ち出さない。Mastodon の非公開投稿は、そのスレッドの中でしか使わない。</li>
+        <li>Discord の公開範囲は、投稿時点のチャンネルの閲覧権限から判定して記録する。</li>
+        <li>Mastodon の返信は、スレッド内で最も狭い公開範囲で投稿する。</li>
+      </ul>
+
+      <h2>背景</h2>
+
+      <p>ておくれロボは、Mastodon のメンション通知を 30 秒ごとに取得して応答する。会話は「スレッド」単位で DB に保存する。応答を生成するときは、次の 3 つをモデルに渡す。</p>
+      <ul>
+        <li>現在のスレッド</li>
+        <li>話し相手との過去のスレッド</li>
+        <li>最近の会話（相手を問わない）</li>
+      </ul>
+      <p>最近の会話は公開の投稿に限っていたが、話し相手との過去のスレッドは公開範囲を区別せずに渡していた。</p>
+
+      <p>ユーザーを表すテーブルと、Mastodon アカウントとの対応表はすでにあった。しかし実際の動作には、次の問題があった。</p>
+      <ul>
+        <li>話し相手との過去の会話をユーザー名で検索していた。ユーザー名は 1 つのプラットフォームの中でしか一意にならない。</li>
+        <li>新しく保存するメッセージにユーザー ID を記録していなかった。ユーザー ID は、ユーザーテーブルを導入したときの一括移行でしか埋まっていなかった。</li>
+        <li>初めて見る Mastodon アカウントの対応付けが、トランザクションのコミット前に処理を抜けて破棄されていた。そのため、新しいアカウントからメッセージが来るたびに、対応付けのないユーザーが作られていた。</li>
+      </ul>
+
+      <p>Discord を追加すると、同じ名前のアカウントが別人である可能性がある。逆に、同じ人が両方のプラットフォームを使うこともある。ユーザーの同一性を名前に頼らずに扱う必要がある。</p>
+
+      <h2>目的と範囲</h2>
+
+      <h3>目的</h3>
+      <ul>
+        <li>Discord 上で、Mastodon と同等の会話（スレッドの継続、過去の会話の参照、話しかけたメッセージの画像の読み取り）を提供する。</li>
+        <li>Discord のユーザーを Mastodon のユーザーと独立に管理しつつ、後から任意のユーザー同士を統合できるようにする。</li>
+        <li>統合したユーザーについては、どちらのプラットフォームで話しても過去の会話を共有する。</li>
+        <li>応答の投稿先で見られない人がいる会話を、モデルの文脈に入れない。</li>
+      </ul>
+
+      <h3>範囲外</h3>
+      <ul>
+        <li>アカウントの自動的な同一人物判定と、ユーザー自身による連携操作。統合は運用者が CLI で行う。</li>
+        <li>統合の取り消し。</li>
+        <li>スラッシュコマンドなど、Discord 固有の操作方法。</li>
+        <li>ボットのロールへのメンション（<code>&lt;@&amp;role&gt;</code>）による応答。</li>
+        <li>DM で返信機能を使わずに続けて送られたメッセージを、同じスレッドとして扱うこと。</li>
+        <li>これまでの不具合で作られた、対応付けのないユーザー行の掃除。</li>
+        <li>投稿後に変わったチャンネルの権限や投稿の公開範囲への追従。</li>
+        <li>アクセス制御の導入前に生成された応答に、すでに含まれている内容の扱い。</li>
+        <li>Discord の過去のメッセージに添付された画像を、スレッドの続きでモデルに渡すこと。</li>
+      </ul>
+
+      <h2>全体構成</h2>
+
+      <p>各プラットフォームの binding は、受け取ったメッセージを共通のメッセージ形式に変換して、ておくれロボの中核に渡す。中核が担うのは次の 4 つ。</p>
+      <ul>
+        <li>スレッドの特定</li>
+        <li>履歴の読み込み</li>
+        <li>モデルの呼び出し</li>
+        <li>メッセージの保存</li>
+      </ul>
+      <p>binding は、プラットフォームへの投稿と、プラットフォーム上の ID との対応付けを担う。ユーザーの解決と統合は中核の責務とし、binding はプラットフォーム上のアカウント ID を渡すだけにする。</p>
+
+      <div class="mermaid">
+flowchart LR
+  M[Mastodon] -->|通知を 30 秒ごとに取得| MB[Mastodon binding]
+  D[Discord] -->|Gateway イベント| DB[Discord binding]
+  MB --> Core[ておくれロボ中核]
+  DB --> Core
+  DB -->|返信元の取得 / 投稿| D
+  MB -->|投稿| M
+  Core --> PG[(PostgreSQL)]
+  Core --> LLM[OpenAI Responses API]
+  CLI[CLI: show-user / merge-users] --> Core
+      </div>
+
+      <h2>設計判断</h2>
+
+      <h3>ユーザーはプラットフォームのアカウントから独立させる</h3>
+      <p><strong>決定:</strong> Discord のアカウントには、初めて見た時点で専用のユーザーを作る。Mastodon のアカウントとは自動では結び付けない。各プラットフォームのアカウントは、プラットフォーム別の対応表でユーザーに結び付ける。新しいユーザーの名前は、そのプラットフォーム上のユーザー名にする。</p>
+      <p><strong>理由:</strong> 名前が一致しても、同一人物とは判断できない。誤って結び付けると、別人の会話履歴がモデルの文脈に入る。対応表方式は既存の Mastodon の対応表と同じ形をしている。プラットフォームを追加するときは、対応表を 1 つ増やせば済む。</p>
+      <details>
+        <summary>検討したが採用しなかった案</summary>
+        <p><strong>プラットフォーム種別と外部 ID を持つ汎用の対応表 1 つにまとめる案。</strong>テーブルの数は増えない。一方で、既存の Mastodon の対応表と、その上のクエリや移行スクリプトを作り直す必要がある。今回は既存の形に合わせる方を選んだ。プラットフォームがさらに増える場合は、再検討の余地がある。</p>
+      </details>
+
+      <h3>ボット自身はプラットフォームをまたいで 1 ユーザーとする</h3>
+      <p><strong>決定:</strong> Discord binding の起動時に、ボットの Discord アカウントを、既存のボットのユーザーに対応付ける。そのアカウントがすでに別のユーザーに対応付けられている場合は、起動を失敗させる。</p>
+      <p><strong>理由:</strong> 保存済みのメッセージがボットの発言かどうかは、ユーザー ID で判定する。過去の返信の連なりを取り込むときに、ボットの投稿をボットの発言として扱うには、この対応付けが必要になる。</p>
+
+      <h3>会話履歴とボット判定はユーザー ID で行う</h3>
+      <p><strong>決定:</strong> 話し相手との過去の会話は、ユーザー ID で検索する。ユーザー ID を持たない入力は、名前での検索にフォールバックする。該当するのは、デバッグ用の <code>talk</code> コマンドに手書きで渡したメッセージだけ。メッセージの保存時には、ユーザー ID と出所プラットフォームを必ず記録する。ボットの発言かどうかもユーザー ID で判定する。ユーザー ID が記録されていない古いメッセージに限り、名前で判定する。</p>
+      <p><strong>理由:</strong> 統合したユーザーは同じユーザー ID を持つ。ID で検索すれば、統合後は追加の処理なしに履歴が共有される。名前で判定すると、Discord に「teobot」という名前のユーザーがいた場合に、その発言がボットの発言として扱われてしまう。</p>
+
+      <h3>統合は物理的な付け替えで行う</h3>
+      <p><strong>決定:</strong> 統合は 1 つのトランザクションで次の順に行う。</p>
+      <ol>
+        <li>統合元ユーザーに結び付いた Mastodon と Discord の対応付けを、統合先へ付け替える。</li>
+        <li>統合元ユーザーのメッセージを、統合先へ付け替える。</li>
+        <li>統合元ユーザーを削除する。</li>
+      </ol>
+      <p>統合後のユーザー名は統合先のものを残す。統合の取り消し機能は用意しない。自分自身への統合と、ボットのユーザーが統合元・統合先のどちらかになる統合は拒否する。</p>
+      <p><strong>理由:</strong> 付け替えてしまえば、すべてのクエリが単純な ID の一致のまま動く。付け替え後も、各メッセージには投稿時のプラットフォーム上のユーザー名が残る。誤って統合した場合でも、手作業で切り分ける手がかりはある。ボットの発言かどうかはユーザー ID で判定するので、ボットと人間を統合すると、人間の発言がボットの発言としてモデルに渡ってしまう。</p>
+      <details>
+        <summary>検討したが採用しなかった案</summary>
+        <p><strong>統合先を指す参照をユーザー行に持たせ、参照時に代表ユーザーへ解決する案。</strong>統合を取り消しやすくなる。一方で、ユーザーを扱うすべてのクエリに解決処理が要り、多段の統合も考慮しなければならない。統合は稀な運用操作なので、単純さを優先した。</p>
+      </details>
+
+      <h3>Discord メッセージとの対応は別テーブルで持つ</h3>
+      <p><strong>決定:</strong> 「Discord のメッセージ ID からておくれロボのメッセージ」への対応を、専用の対応表に保存する。ボットの 1 つの応答を複数の Discord メッセージに分割して投稿した場合は、すべての分割部分を同じメッセージに対応付ける。ユーザーの発言も、保存と同じトランザクションで対応付ける。</p>
+      <p><strong>理由:</strong> Mastodon では、最後に投稿した ID だけをメッセージ行に持っている。そのため、分割した途中の投稿に返信されると、既知のスレッドとして辿れない。別テーブルにすれば 1 対多を表現できるうえ、メッセージ表にプラットフォーム固有の列を増やさずに済む。</p>
+
+      <h3>メッセージの出所プラットフォームを記録する</h3>
+      <p><strong>決定:</strong> 各メッセージに、出所のプラットフォームを記録する。既存の行はすべて Mastodon とする。保存済みのメッセージをモデルに渡すときは、メタデータのプラットフォーム表記にこの値を使う。ボットの応答には、投稿先のプラットフォームを記録する。</p>
+      <p><strong>理由:</strong> 過去の会話や最近の会話には、両方のプラットフォームのメッセージが混ざる。出所が分からないと、モデルは同名の別人を区別できない。システムプロンプトにも、Discord でも活動していることと、同名のユーザーが同一人物とは限らないことを追記した。</p>
+
+      <h3>応答する条件</h3>
+      <p><strong>決定:</strong> 次のいずれかに当てはまるメッセージに応答する。</p>
+      <ul>
+        <li>DM</li>
+        <li>ボットへのユーザーメンションを含む</li>
+        <li>ボットの発言への返信（返信時の通知がオフでも対象）</li>
+      </ul>
+      <p>次のメッセージは無視する。</p>
+      <ul>
+        <li>ボット自身の投稿</li>
+        <li>他のボットの投稿</li>
+        <li>参加通知などのシステムメッセージ</li>
+      </ul>
+      <p>転送されたメッセージは返信として扱わない。</p>
+      <p><strong>理由:</strong> Mastodon の「メンションに応答する」という振る舞いに揃える。Discord では返信時の通知をオフにできるので、返信も条件に含める。他のボットを無視するのは、ボット同士の応答の無限ループを防ぐため。</p>
+
+      <h3>スレッドの再構成</h3>
+      <p><strong>決定:</strong> 返信されたメッセージから返信元を遡り、ておくれロボが既に知っているメッセージに当たるまでの未知のメッセージだけを取り込む。遡るのは最大 20 件まで。取り込んだメッセージの保存先は、次のように決める。</p>
+      <ul>
+        <li>既知のメッセージがあり、そのメッセージで終わる進行中のスレッドがある場合は、そのスレッドに追記する。</li>
+        <li>既知のメッセージはあるが、そのメッセージで終わる進行中のスレッドがない場合は、そのメッセージで分岐した新しいスレッドを作る。</li>
+        <li>既知のメッセージに当たらなかった場合は、新しいスレッドとして取り込む。</li>
+      </ul>
+      <p>直接の返信元を取得できない場合（削除済みなど）は、新しいスレッドとして応答する。途中の祖先を取得できない場合は、そこまでの連なりで打ち切る。</p>
+      <p><strong>理由:</strong> Mastodon 側は、毎回祖先全体を取り込み直す。そのため、同じ投稿が DB に重複して保存される。Discord ではメッセージの対応付けが一意なので、重複して取り込むことはできない。既知の部分を再利用すれば、会話の分岐も保たれる。</p>
+
+      <div class="mermaid">
+flowchart TD
+  S[返信されたメッセージ] --> P{返信元を取得できるか}
+  P -->|いいえ| N[新しいスレッドで応答]
+  P -->|はい| K{返信元は既知か}
+  K -->|はい| A[既知メッセージを起点にする]
+  K -->|いいえ| C[未知の連なりに追加して<br>さらに返信元へ]
+  C --> L{20 件に達したか<br>/ 返信元がないか}
+  L -->|いいえ| K
+  L -->|はい| I[未知の連なりだけで<br>新しいスレッドを作る]
+  A --> E{起点で終わる<br>進行中スレッドがあるか}
+  E -->|はい| X[そのスレッドに追記]
+  E -->|いいえ| F[起点で分岐した<br>スレッドに追記]
+      </div>
+
+      <h3>画像は保存しない</h3>
+      <p><strong>決定:</strong> 対象は、PNG、JPEG、WebP、GIF のいずれかで、5 MB 以下の添付画像。話しかけたメッセージの画像は、Discord 上の URL のままモデルに渡す。画像も URL も DB には保存しないので、スレッドの続きでは過去の画像はモデルに渡らない。対象外の画像は省いて応答を続ける。ボット自身の投稿の画像は扱わない。</p>
+      <p><strong>理由:</strong> Discord の添付ファイルの URL は、一定時間で失効する。スレッドの続きでは過去の画像もモデルに再送するので、URL を保存すると、古いスレッドの続きで画像を取得できず、応答生成ごと失敗する。画像のデータを保存すれば失効は避けられるが、DB の容量が大きく増える。</p>
+      <details>
+        <summary>検討したが採用しなかった案</summary>
+        <p><strong>受信時にダウンロードし、data URL として保存する案。</strong>スレッドの続きでも画像を参照できる。一方で、画像 1 枚あたり最大で約 6.7 MB（5 MB の Base64 表現）が DB に入る。過去の画像を参照する手段は、別途検討する。</p>
+      </details>
+
+      <h3>投稿時の通知の抑制</h3>
+      <p><strong>決定:</strong> 応答本文に含まれるメンションは、誰にも通知しない。返信先の作者への通知は、最初の分割部分だけで行う。2 つ目以降の分割部分は、直前の部分への返信として連ねる。1 件あたりの長さの上限は 1,900 文字とする。</p>
+      <p><strong>理由:</strong> モデルの出力に <code>@everyone</code> やユーザーメンションが含まれても、通知が飛ばないようにする。Mastodon では文字列を置き換えて回避しているが、Discord では投稿 API の指定で確実に抑止できる。返信として連ねておけば、後から返信元を遡ったときに、分割部分も一連の会話として辿れる。</p>
+
+      <h3>並行処理と障害の分離</h3>
+      <p><strong>決定:</strong> Discord のイベントは同時に届くことがあるが、応答処理は 1 件ずつ直列に実行する。サーバーの起動コマンドは、設定されているプラットフォームの binding を並行して動かす。片方が停止しても、もう片方は動き続ける。終了シグナルを受けると、両方を止めてから終了する。</p>
+      <p><strong>理由:</strong> スレッドの保存は、直列化可能分離レベルのトランザクションで行う。並行に実行すると、衝突して失敗することがある。また、Discord の設定ミスで Mastodon の応答まで止めたり、コンテナを再起動ループに陥らせたりしないようにする。代わりに、Discord binding の起動失敗はログにしか現れない。</p>
+
+      <h2>文脈のアクセス制御</h2>
+
+      <p>モデルは、渡された文脈の内容に応答の中で言及しうる。応答を投稿する場所で見られない人がいるメッセージを文脈に入れると、その内容が漏れる。この節では、どのメッセージを文脈に入れてよいかの判定を定める。</p>
+
+      <h3>判定の基準</h3>
+      <p><strong>決定:</strong> 判定は応答の投稿先を基準に行う。文脈の候補となる各メッセージを、投稿先から見た区分に分類し、区分と文脈の種類の組ごとに可否を決める。許可表に載っていない組と、公開範囲が分からないメッセージは拒否する。文脈の種類は次の 3 つ。</p>
+      <ul>
+        <li>現在のスレッド</li>
+        <li>話し相手との過去のスレッド</li>
+        <li>最近の会話</li>
+      </ul>
+      <p><strong>理由:</strong> 漏れるかどうかは、メッセージを見られた人の範囲と、応答を見る人の範囲の関係で決まる。メッセージの公開範囲だけで判断すると、非公開チャンネルの会話をそのチャンネルの中で使うことまで禁じてしまう。</p>
+
+      <h3>メッセージの公開範囲</h3>
+      <p><strong>決定:</strong> 公開範囲は投稿された時点のものをメッセージと一緒に記録し、後から変わっても追従しない。プラットフォームごとの判定は次のとおり。</p>
+      <dl>
+        <dt>Mastodon</dt>
+        <dd>公開と未収載は公開、フォロワー限定とダイレクトは非公開とする。従来の区分のまま変えない。</dd>
+        <dt>Discord のチャンネル</dt>
+        <dd>サーバーの全員（@everyone ロール）がチャンネルを閲覧できれば公開、それ以外は非公開とする。閲覧できるかは、@everyone ロールの基本権限にチャンネル固有の上書きを適用して求める。管理者権限があれば閲覧できるものとみなす。</dd>
+        <dt>Discord のスレッド</dt>
+        <dd>公開スレッドとフォーラムの投稿は、親チャンネルの公開範囲に従う。プライベートスレッドは非公開とする。</dd>
+        <dt>Discord の DM</dt>
+        <dd>非公開とする。</dd>
+      </dl>
+      <p>Discord のメッセージには、公開範囲に加えて、サーバー、投稿されたチャンネル、公開範囲を決めるチャンネル（以下「スコープ」）を記録する。スコープは、公開スレッドとフォーラムの投稿では親チャンネル、それ以外では投稿されたチャンネルそのものになる。チャンネルやロールの情報を取得できない場合は非公開とする。</p>
+      <p>ボットの応答には、投稿先の公開範囲を記録する。Discord では受け取ったメッセージと同じ場所に投稿するので、同じ場所の情報を記録する。</p>
+      <p><strong>理由:</strong> ボットに話しかけた時点で、その発言はすでにその範囲の人に見えていた。後からの変化に追従するには、権限の変更を監視し続ける必要がある。公開スレッドには親チャンネルを見られる人なら誰でも参加できるので、親と同じ範囲として扱える。プライベートスレッドは招待された人にしか見えない。</p>
+
+      <h3>投稿先から見た区分</h3>
+      <p><strong>決定:</strong> 各メッセージを次のいずれかに分類する。</p>
+      <dl>
+        <dt>Mastodon 公開 / Mastodon 非公開</dt>
+        <dd>Mastodon のメッセージを、記録した公開範囲で分ける。投稿先がどこでも同じ区分になる。</dd>
+        <dt>Discord 同一スコープ</dt>
+        <dd>投稿先と同じサーバー・同じスコープのメッセージ。DM では、同じ DM のメッセージ。</dd>
+        <dt>Discord 同一サーバーの公開チャンネル</dt>
+        <dd>投稿先と同じサーバーで、スコープが異なる公開のメッセージ。</dd>
+        <dt>Discord 同一サーバーの非公開チャンネル</dt>
+        <dd>投稿先と同じサーバーで、スコープが異なる非公開のメッセージ。プライベートスレッドを含む。</dd>
+        <dt>Discord その他</dt>
+        <dd>別のサーバーや別の DM のメッセージ。投稿先が Mastodon の場合、Discord のメッセージはすべてこの区分になる。</dd>
+        <dt>不明</dt>
+        <dd>場所と公開範囲の記録がない Discord のメッセージ。</dd>
+      </dl>
+
+      <h3>許可表</h3>
+      <p><strong>決定:</strong> 区分と投稿先の組ごとの可否は表 1 のとおり。「可」は 3 種類の文脈すべてで使えることを表す。</p>
+      <table class="doc-wide">
+        <caption>表 1: 文脈に入れてよいメッセージ</caption>
+        <thead>
+          <tr><th scope="col">区分</th><th scope="col">Mastodon（公開・未収載）</th><th scope="col">Mastodon（フォロワー限定・ダイレクト）</th><th scope="col">Discord</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Mastodon 公開</th><td>可</td><td>可</td><td>可</td></tr>
+          <tr><th scope="row">Mastodon 非公開</th><td>不可</td><td>現在のスレッドのみ</td><td>不可</td></tr>
+          <tr><th scope="row">Discord 同一スコープ</th><td>—</td><td>—</td><td>可</td></tr>
+          <tr><th scope="row">Discord 同一サーバーの公開チャンネル</th><td>—</td><td>—</td><td>可</td></tr>
+          <tr><th scope="row">Discord 同一サーバーの非公開チャンネル</th><td>—</td><td>—</td><td>不可</td></tr>
+          <tr><th scope="row">Discord その他</th><td>不可</td><td>不可</td><td>不可</td></tr>
+          <tr><th scope="row">不明</th><td>不可</td><td>不可</td><td>不可</td></tr>
+        </tbody>
+      </table>
+      <p>「—」は、その投稿先では生じない組を表す。</p>
+      <p><strong>理由:</strong> Discord の会話は同じサーバーの中に閉じる。サーバーの外へ持ち出すと、メンバー以外の誰に見えるかを投稿先ごとに場合分けする必要があり、見落としの余地が大きい。Mastodon の公開投稿は誰でも見られるので、Discord の文脈に入れてよい。</p>
+      <p>Mastodon の非公開投稿をそのスレッドの外で使わないのは、宛先が話し相手 1 人とは限らないから。フォロワー限定の返信は話し相手以外のフォロワーにも見え、ダイレクトも複数の宛先を持てる。また、記録している区分は公開・非公開の 2 段階で、フォロワー限定とダイレクトを区別できない。</p>
+      <p>区分は公開範囲だけで決め、第三者の発言について本人の同意は問わない。同じ範囲の人にはすでに見えていた発言なので、その範囲の中で使っても、新たに見える人は増えない。</p>
+
+      <h3>Discord での具体例</h3>
+      <p>同じサーバーに、公開チャンネル #general と非公開チャンネル #secret がある場合の判定を表 2 に示す。#secret の下には、公開スレッドとプライベートスレッドが 1 つずつある。</p>
+      <table class="doc-wide">
+        <caption>表 2: 話しかけた場所と、文脈に入る過去の会話</caption>
+        <thead>
+          <tr><th scope="col">話しかけた場所</th><th scope="col">過去の会話の場所</th><th scope="col">区分</th><th scope="col">可否</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">#secret</th><td>#secret</td><td>Discord 同一スコープ</td><td>可</td></tr>
+          <tr><th scope="row">#secret</th><td>#secret の公開スレッド</td><td>Discord 同一スコープ</td><td>可</td></tr>
+          <tr><th scope="row">#secret の公開スレッド</th><td>#secret</td><td>Discord 同一スコープ</td><td>可</td></tr>
+          <tr><th scope="row">#secret</th><td>#general</td><td>Discord 同一サーバーの公開チャンネル</td><td>可</td></tr>
+          <tr><th scope="row">#general</th><td>#secret</td><td>Discord 同一サーバーの非公開チャンネル</td><td>不可</td></tr>
+          <tr><th scope="row">#secret のプライベートスレッド</th><td>同じプライベートスレッド</td><td>Discord 同一スコープ</td><td>可</td></tr>
+          <tr><th scope="row">#secret</th><td>#secret のプライベートスレッド</td><td>Discord 同一サーバーの非公開チャンネル</td><td>不可</td></tr>
+          <tr><th scope="row">#secret のプライベートスレッド</th><td>#secret</td><td>Discord 同一サーバーの非公開チャンネル</td><td>不可</td></tr>
+          <tr><th scope="row">#secret</th><td>別のサーバーのチャンネル</td><td>Discord その他</td><td>不可</td></tr>
+        </tbody>
+      </table>
+      <p>公開スレッドと親チャンネルが互いの会話を使えるのは、両者のスコープがどちらも親チャンネルになるから。公開スレッドには親チャンネルを見られる人なら誰でも参加できるので、見られる人の範囲は同じになる。</p>
+      <p>プライベートスレッドのスコープはスレッド自身なので、親チャンネルとは別のスコープになる。親チャンネルのメンバー全員がプライベートスレッドに招待されているとは限らないので、スレッドの会話を親チャンネルで使うと漏れる。逆向きは、スレッドのメンバーは通常は親チャンネルも閲覧できるので漏れにくい。しかし、権限の組み合わせを確かめずに済むよう、区分を単純に保つことを優先して不可とした。</p>
+
+      <h3>スレッド単位の判定</h3>
+      <p><strong>決定:</strong> 話し相手との過去のスレッドは、スレッド内のすべてのメッセージが許可される場合に限り文脈に入れる。1 件でも許可されないメッセージがあれば、スレッドごと除外する。最近の会話はメッセージごとに判定する。新しいものから順に調べて許可されたものを 50 件集め、調べるのは最大 1,000 件までとする。</p>
+      <p><strong>理由:</strong> スレッド内の許可されたメッセージ、特にボットの応答は、許可されないメッセージを引用したり要約したりしている可能性がある。一方、ボットの応答は投稿先の公開範囲で記録され、その応答を生成したときの文脈もその範囲で許可されたものに限られる。そのため、最近の会話はメッセージ単位で判定しても漏れない。調べる件数に上限を設けるのは、許可されないメッセージが続いたときに表全体を走査しないため。</p>
+
+      <h3>現在のスレッドの保護</h3>
+      <p><strong>決定:</strong> 現在のスレッドと受け取ったメッセージに、投稿先で許可されないメッセージが 1 件でもあれば、応答を生成しない。受け取ったメッセージ自体が許可されない場合は、スレッドを作る前に処理を止める。</p>
+      <p><strong>理由:</strong> 現在のスレッドは応答の前提なので、一部を除いて渡すと会話が成り立たない。全体を渡せば漏れる。通常の経路では、Mastodon は次の公開範囲の調整により、Discord は同じチャンネル内の返信しか辿らないことにより、この状態にはならない。起きた場合は不整合とみなし、安全側に倒して止める。</p>
+
+      <h3>Mastodon の返信の公開範囲</h3>
+      <p><strong>決定:</strong> Mastodon の返信は、受け取った投稿とその祖先の投稿のうち、最も狭い公開範囲で投稿する。狭さの順は、公開、未収載、フォロワー限定、ダイレクトとし、未知の公開範囲はダイレクトとみなす。スレッドの途中への返信では、既知のスレッドであっても祖先を毎回 Mastodon から取得する。取得に失敗した場合は応答しない。</p>
+      <p><strong>理由:</strong> 従来は返信先の投稿の公開範囲をそのまま使っていた。そのため、フォロワー限定のスレッドの途中に公開の投稿が来ると、スレッドの内容を踏まえた応答が公開で投稿されていた。保存済みのスレッドの区分ではフォロワー限定とダイレクトを区別できないので、祖先の公開範囲は Mastodon から取得する。</p>
+
+      <h2>データモデル</h2>
+
+      <p>マイグレーション 0008 と 0009 で追加・変更したのは、次のテーブルと列。既存テーブルとの関係は図のとおり。</p>
+
+      <div class="mermaid">
+erDiagram
+  users ||--o{ mastodon_user_mappings : "対応付け"
+  users ||--o{ discord_user_mappings : "対応付け"
+  users ||--o{ chatgpt_messages : "発言者 (user_id)"
+  chatgpt_messages ||--o{ discord_message_mappings : "投稿先"
+  chatgpt_messages ||--o| discord_message_locations : "場所と公開範囲"
+  chatgpt_messages ||--o{ chatgpt_threads_rel : "所属"
+  chatgpt_threads ||--o{ chatgpt_threads_rel : "構成"
+  discord_user_mappings {
+    text discord_user_id UK
+    uuid user_id FK
+  }
+  discord_message_mappings {
+    text discord_message_id PK
+    text discord_channel_id
+    uuid chatgpt_message_id FK
+  }
+  discord_message_locations {
+    uuid chatgpt_message_id PK
+    text guild_id "DM では NULL"
+    text channel_id
+    text scope_channel_id
+    varchar visibility "public / private"
+  }
+  chatgpt_messages {
+    uuid id PK
+    uuid user_id FK
+    varchar channel_type "追加。既定 mastodon"
+    varchar user_name
+    varchar mastodon_status_id
+    varchar privacy_level "public / private"
+  }
+      </div>
+
+      <dl>
+        <dt><code>discord_user_mappings</code>（新規）</dt>
+        <dd>Discord のユーザー ID（snowflake）からユーザーへの対応。Discord のユーザー ID は一意。ユーザー ID には索引を張る。</dd>
+        <dt><code>discord_message_mappings</code>（新規）</dt>
+        <dd>Discord のメッセージ ID から、ておくれロボのメッセージへの対応。Discord のメッセージ ID が主キーで、チャンネル ID も保持する。同じメッセージ ID の挿入は無視する。</dd>
+        <dt><code>discord_message_locations</code>（新規、0009）</dt>
+        <dd>Discord のメッセージの場所と、投稿時点の公開範囲。ておくれロボのメッセージ 1 件につき 1 行で、分割投稿した応答も 1 行になる。サーバー ID は DM では NULL。公開範囲は <code>public</code> か <code>private</code> に限る。サーバー ID とスコープのチャンネル ID に索引を張る。同じメッセージの挿入は無視する。</dd>
+        <dt><code>chatgpt_messages.channel_type</code>（新規列）</dt>
+        <dd>メッセージの出所プラットフォーム。<code>mastodon</code> または <code>discord</code>。NOT NULL で、既定値は <code>mastodon</code>。</dd>
+        <dt>索引</dt>
+        <dd>メッセージの（ユーザー ID, 時刻）と、Mastodon 対応表のユーザー ID。前者は、ユーザー ID による履歴検索に使う。後者は、統合時の付け替えに使う。</dd>
+      </dl>
+      <p>Mastodon のメッセージの公開範囲には、既存の <code>chatgpt_messages.privacy_level</code> を使う。値のない行は非公開として扱う。</p>
+
+      <h2>メッセージ処理の流れ</h2>
+
+      <p>Discord でメッセージを受け取ってから応答するまでの流れを示す。応答生成の間は、入力中表示を 8 秒ごとに送り直す。</p>
+
+      <div class="mermaid">
+sequenceDiagram
+  participant U as Discord ユーザー
+  participant G as Discord
+  participant B as Discord binding
+  participant C as ておくれロボ中核
+  participant DB as PostgreSQL
+  U->>G: メンション / 返信 / DM
+  G->>B: メッセージ作成イベント
+  B->>B: 応答条件の判定・直列化ロック
+  B->>B: 場所と公開範囲の判定
+  B->>G: 入力中表示（8 秒ごと）
+  B->>C: 返信元の検索
+  C->>DB: Discord メッセージ ID で照会
+  opt 返信元が未知
+    B->>G: 返信元を遡って取得（最大 20 件）
+    B->>C: 未知の連なりを取り込み
+  end
+  B->>C: ユーザーの解決（なければ作成）
+  B->>C: 応答の生成（投稿先を指定）
+  C->>DB: 現在のスレッドの読み込み
+  C->>C: 現在のスレッドの検査
+  C->>DB: 履歴の読み込み（ユーザー ID、投稿先で許可されたもの）
+  C->>C: モデル呼び出し
+  C->>DB: 発言と応答を保存（Discord 対応付けと場所を含む）
+  B->>G: 応答を投稿（分割時は連続した返信）
+  B->>C: 投稿した Discord メッセージ ID を記録
+  C->>DB: 対応付けを保存
+      </div>
+
+      <h3>モデルに渡すメッセージの形</h3>
+      <p>ユーザーの発言は、メンションを <code>@ユーザー名</code> の形に置き換える。そのうえで冒頭のメンションを取り除き、末尾にメタデータを付ける。項目は Mastodon の形式に揃えている。ボット自身の過去の投稿には、メタデータを付けない。</p>
+      <pre><code class="language-text">こんにちは @alice
+&lt;metadata&gt;
+Account: alice (Alice)
+Posted At: 2026-11-28T12:34:56Z
+Location: #general (サーバー名)
+Visibility: public
+&lt;/metadata&gt;</code></pre>
+      <p><code>Location</code> は、DM なら <code>DM</code> になる。サーバーの場合は「チャンネル名（サーバー名）」で、Gateway のキャッシュから名前を引けないときは <code>guild channel</code> になる。<code>Visibility</code> は、判定して記録した公開範囲（<code>public</code> または <code>private</code>）になる。</p>
+
+      <h3>応答の投稿と記録</h3>
+      <p>モデルの出力からは、末尾の <code>&lt;responseMeta&gt;</code> 部分を取り除いてから投稿する。真面目度のメトリクスは、取り除くときに記録する。この処理は Mastodon binding と共通にした。</p>
+      <p>分割投稿の途中で失敗した場合でも、投稿できた分の Discord メッセージ ID は記録する。そのうえで、エラーとして報告する。</p>
+
+      <h2>マイグレーション</h2>
+
+      <p>0008 は、テーブルと列の追加に加えて、同じトランザクションで既存データを補完する。</p>
+      <ol>
+        <li>メッセージがあるのに対応付けのない Mastodon アカウントについて、ユーザーと対応付けを作る。空のユーザー名は、ボット（<code>teobot</code>）として扱う。</li>
+        <li>ユーザー ID が空のメッセージについて、Mastodon の対応表からユーザー ID を埋める。</li>
+      </ol>
+
+      <p>補完は何度実行しても同じ結果になる。down マイグレーションは追加したテーブル・列・索引を削除するが、補完したユーザー ID と対応付けは元に戻さない。</p>
+      <p>0009 は、Discord のメッセージの場所と公開範囲のテーブルを追加する。既存データの補完はない。この PR より前に Discord のメッセージは保存されていないので、場所の記録がない Discord のメッセージは生じない。down マイグレーションはテーブルを削除する。</p>
+
+      <div class="notification is-warning is-light">
+        <p><strong>注意</strong><br>以前の不具合で作られた、対応付けもメッセージも持たないユーザー行は残る。動作には影響しないが、ユーザー数を数える用途では過大になる。</p>
+      </div>
+
+      <h2>ユーザーの確認と統合</h2>
+
+      <p>統合は CLI で行う。ユーザーは次のいずれかの形式で指定する。</p>
+      <table>
+        <caption>表 3: ユーザーの指定形式</caption>
+        <thead>
+          <tr><th scope="col">形式</th><th scope="col">意味</th><th scope="col">例</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>&lt;uuid&gt;</code> / <code>id:&lt;uuid&gt;</code></th><td>ユーザー ID</td><td><code>id:0193…</code></td></tr>
+          <tr><th scope="row"><code>mastodon:&lt;acct&gt;</code></th><td>Mastodon アカウント</td><td><code>mastodon:osa_k</code></td></tr>
+          <tr><th scope="row"><code>discord:&lt;id&gt;</code></th><td>Discord ユーザー ID</td><td><code>discord:123456789012345678</code></td></tr>
+        </tbody>
+      </table>
+
+      <p><code>merge-users</code> は、<code>-yes</code> を付けない限り、統合対象の 2 ユーザーを表示するだけで何も変更しない。本番コンテナでは、環境変数を持つ稼働中のコンテナ内で実行する。</p>
+      <pre><code class="language-bash">docker compose exec teobot ./bin/teobot show-user discord:123456789012345678
+docker compose exec teobot ./bin/teobot merge-users mastodon:osa_k discord:123456789012345678
+docker compose exec teobot ./bin/teobot merge-users -yes mastodon:osa_k discord:123456789012345678</code></pre>
+      <p>出力例（ID は省略して表記）:</p>
+      <pre><code class="language-text">into: 0193…02 (name="osa_k", mastodon=[osa_k], discord=[], messages=2)
+from: 0193…9a (name="osa_k", mastodon=[], discord=[123456789012345678], messages=2)
+merged: 0193…02 (name="osa_k", mastodon=[osa_k], discord=[123456789012345678], messages=4)</code></pre>
+
+      <h2>既存の動作への影響</h2>
+
+      <dl>
+        <dt>Mastodon のユーザー解決</dt>
+        <dd>ユーザーの作成と対応付けを、1 つのトランザクションでコミットするようにした。新しいアカウントからのメッセージのたびにユーザーが増える不具合は解消する。</dd>
+        <dt>Mastodon のメッセージ保存</dt>
+        <dd>ユーザー ID と出所プラットフォームを記録するようになった。ボットの応答の公開範囲は、受け取った投稿ではなく、実際に投稿する公開範囲から決める。</dd>
+        <dt>Mastodon の返信の公開範囲</dt>
+        <dd>スレッド内で最も狭い公開範囲で投稿するようになった。フォロワー限定やダイレクトのスレッドの途中に公開の投稿で話しかけても、返信は狭い方の公開範囲になる。スレッドの途中への返信では、Mastodon API の呼び出しが 1 回増える。</dd>
+        <dt>話し相手との過去の会話</dt>
+        <dd>投稿先で許可されないメッセージを含むスレッドは、文脈に入らなくなった。Mastodon 上の公開の返信では、非公開投稿を含むスレッドが除外される。公開範囲の列を追加する前の古いメッセージは非公開として記録されているので、同様に除外される。</dd>
+        <dt>最近の会話</dt>
+        <dd>従来は公開のメッセージを DB 上で新しい順に 50 件取得していた。現在は投稿先ごとに判定するので、Discord では同じスコープの非公開のメッセージも入る。時刻の記録がないメッセージは対象外にした（従来は先頭に並んでいた）。</dd>
+        <dt>サーバーの起動</dt>
+        <dd>Mastodon の binding は、Mastodon のアクセストークンが設定されているときだけ起動する。どちらのプラットフォームも設定されていない場合は、エラーで終了する。SIGINT / SIGTERM で停止する。</dd>
+        <dt>システムプロンプト</dt>
+        <dd>Discord でも活動していること、メタデータからプラットフォームを判別できること、同名のユーザーが同一人物とは限らないことを追記した。</dd>
+        <dt><code>talk</code> コマンド</dt>
+        <dd>投稿先とみなす Mastodon の公開範囲を <code>-visibility</code> で指定する。既定は <code>public</code>。</dd>
+      </dl>
+
+      <h2>実装の対応表</h2>
+
+      <p>ここまでの概念と、実装上の場所の対応を示す。</p>
+      <table class="doc-wide">
+        <caption>表 4: 概念と実装の対応</caption>
+        <thead>
+          <tr><th scope="col">概念</th><th scope="col">ファイル</th><th scope="col">主な識別子</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row">Discord binding 全体</th><td><code>internal/discord/binding.go</code></td><td><code>TeobotBinding</code>, <code>Run</code></td></tr>
+          <tr><th scope="row">応答する条件</th><td><code>internal/discord/binding.go</code></td><td><code>shouldRespond</code></td></tr>
+          <tr><th scope="row">スレッドの再構成</th><td><code>internal/discord/binding.go</code></td><td><code>findReplyTarget</code>, <code>fetchParent</code></td></tr>
+          <tr><th scope="row">既知メッセージへの追記</th><td><code>internal/service/teobot/history.go</code></td><td><code>ExtendThread</code></td></tr>
+          <tr><th scope="row">Discord の公開範囲の判定</th><td><code>internal/discord/location.go</code></td><td><code>locate</code>, <code>everyoneCanView</code></td></tr>
+          <tr><th scope="row">投稿先・区分・許可表</th><td><code>internal/service/teobot/acl.go</code></td><td><code>Destination</code>, <code>Categorize</code>, <code>allowsCategory</code></td></tr>
+          <tr><th scope="row">現在のスレッドの保護</th><td><code>internal/service/teobot/talk.go</code></td><td><code>Talk</code>, <code>buildCurrentThreadMessages</code></td></tr>
+          <tr><th scope="row">最近の会話の読み込み</th><td><code>internal/service/teobot/repository.go</code></td><td><code>LoadRecentMessages</code></td></tr>
+          <tr><th scope="row">Mastodon の返信の公開範囲</th><td><code>internal/mastodon/binding.go</code></td><td><code>replyVisibility</code>, <code>GenerateResponse</code></td></tr>
+          <tr><th scope="row">画像の扱い</th><td><code>internal/discord/binding.go</code>, <code>internal/service/teobot/types.go</code></td><td><code>collectImages</code>, <code>TransientImageUrls</code></td></tr>
+          <tr><th scope="row">投稿と通知の抑制</th><td><code>internal/discord/binding.go</code></td><td><code>postReply</code></td></tr>
+          <tr><th scope="row">ユーザーの解決</th><td><code>internal/service/teobot/users.go</code></td><td><code>ResolveMastodonUser</code>, <code>ResolveDiscordUser</code></td></tr>
+          <tr><th scope="row">ボットの Discord アカウント</th><td><code>internal/service/teobot/users.go</code></td><td><code>EnsureDiscordUserMapping</code></td></tr>
+          <tr><th scope="row">ユーザーの統合</th><td><code>internal/service/teobot/users.go</code></td><td><code>MergeUsers</code>, <code>FindUserByRef</code></td></tr>
+          <tr><th scope="row">ユーザー ID による履歴検索</th><td><code>internal/service/teobot/history.go</code></td><td><code>loadConversationHistory</code></td></tr>
+          <tr><th scope="row">ボット判定</th><td><code>internal/service/teobot/repository.go</code></td><td><code>isBotUser</code></td></tr>
+          <tr><th scope="row">応答メタデータの除去</th><td><code>internal/service/teobot/response.go</code></td><td><code>PostableText</code></td></tr>
+          <tr><th scope="row">CLI とサーバー起動</th><td><code>cmd/teobot_new/main.go</code></td><td><code>runServer</code>, <code>doMergeUsers</code></td></tr>
+          <tr><th scope="row">スキーマと補完</th><td><code>db/migrations/0008_discord.up.sql</code></td><td>—</td></tr>
+          <tr><th scope="row">場所と公開範囲のスキーマ</th><td><code>db/migrations/0009_discord_message_locations.up.sql</code></td><td>—</td></tr>
+        </tbody>
+      </table>
+
+      <h2>設定</h2>
+
+      <table>
+        <caption>表 5: 追加した環境変数</caption>
+        <thead>
+          <tr><th scope="col">環境変数</th><th scope="col">必須</th><th scope="col">内容</th></tr>
+        </thead>
+        <tbody>
+          <tr><th scope="row"><code>DISCORD_BOT_TOKEN</code></th><td>Discord を使う場合</td><td>ボットのトークン</td></tr>
+        </tbody>
+      </table>
+
+      <p>Developer Portal では、ボットの Message Content Intent を有効にする必要がある。招待時の権限は次の 4 つ。</p>
+      <ul>
+        <li>View Channels</li>
+        <li>Send Messages</li>
+        <li>Send Messages in Threads</li>
+        <li>Read Message History（返信元を遡るために必要）</li>
+      </ul>
+      <p>公開範囲の判定に使うチャンネルとロールの情報は、Gateway のキャッシュから読む。キャッシュにない場合は REST API で取得する。追加の権限は要らない。</p>
+
+      <h2>検証</h2>
+
+      <ul class="checklist">
+        <li><input type="checkbox" checked disabled> 応答条件、メッセージ変換、画像の選別、長文の分割と通知抑制の単体テスト</li>
+        <li><input type="checkbox" checked disabled> Discord の公開範囲の判定（チャンネル、スレッド、フォーラム、プライベートスレッド、DM、管理者権限、情報の取得失敗）の単体テスト</li>
+        <li><input type="checkbox" checked disabled> 区分の分類、許可表の全組、Mastodon の返信の公開範囲の単体テスト</li>
+        <li><input type="checkbox" checked disabled> 使い捨ての PostgreSQL 17.5 でのマイグレーション 0001〜0009（0008 は補完対象のデータを投入して確認）</li>
+        <li><input type="checkbox" checked disabled> 0008 の down → up の往復と、補完を繰り返しても結果が変わらないこと</li>
+        <li><input type="checkbox" checked disabled> ユーザーの解決・統合・履歴共有・Discord 対応付けと場所・スレッド追記・保存しない画像の結合テスト（<code>TEOBOT_TEST_DB_URL</code> を設定したときだけ実行）</li>
+        <li><input type="checkbox" checked disabled> 投稿先ごとの過去のスレッドと最近の会話の絞り込み、DB から復元した公開範囲による現在のスレッドの検査、最近の会話のページ送りの結合テスト</li>
+        <li><input type="checkbox" checked disabled> 許可表を意図的に緩めると、単体テストと結合テストが失敗すること</li>
+        <li><input type="checkbox" checked disabled> <code>show-user</code> / <code>merge-users</code> の手動実行（確認表示、統合、ボットを含む統合の拒否）</li>
+        <li><input type="checkbox" disabled> 実際の Discord サーバーでの動作確認（公開範囲の判定を含む）</li>
+        <li><input type="checkbox" disabled> モデル呼び出しを含めた応答生成の通し確認</li>
+      </ul>
+
+      <h2>リスクと未解決の論点</h2>
+
+      <dl>
+        <dt>アクセス制御の導入前に生成された応答</dt>
+        <dd>導入前の応答は、非公開投稿を含む過去のスレッドを文脈にして生成された可能性がある。その応答は投稿時の公開範囲で記録されているので、公開の応答として文脈に入りうる。</dd>
+        <dt>投稿後の公開範囲の変化</dt>
+        <dd>公開チャンネルを後から非公開にしても、それまでのメッセージは公開のまま扱う。チャンネルから外れたメンバーや、後から投稿を削除・公開範囲を変更した場合も追従しない。</dd>
+        <dt>@everyone 以外の権限</dt>
+        <dd>公開範囲は @everyone ロールの閲覧権限だけで判定する。@everyone では閲覧できず、多くのメンバーが持つロールで閲覧できるチャンネルは非公開になり、同じサーバーの他のチャンネルでは使われない。逆に、個別のメンバーへの閲覧拒否は考慮しない。</dd>
+        <dt>Mastodon の非公開投稿の活用範囲</dt>
+        <dd>ダイレクトで 1 対 1 で話している場合でも、話し相手との過去の非公開スレッドは文脈に入らない。宛先が話し相手だけであることを確かめられれば緩められる。</dd>
+        <dt>プライベートスレッドからの親チャンネルの参照</dt>
+        <dd>プライベートスレッドの中では、親チャンネルの会話を使わない。スレッドのメンバーが親チャンネルを閲覧できることを確かめられれば、親チャンネルを同一スコープとして扱うよう緩められる。</dd>
+        <dt>最近の会話の件数不足</dt>
+        <dd>許可されないメッセージが続くと、1,000 件を調べても 50 件に満たないことがある。その場合は見つかった分だけを渡す。</dd>
+        <dt>プラットフォーム間の並行実行</dt>
+        <dd>Discord の処理は直列化しているが、Mastodon の処理との間は直列化していない。同時に保存してトランザクションが衝突すると、その応答は失敗し、再試行されない。</dd>
+        <dt>改行のない長い行</dt>
+        <dd>分割は行単位で行う。改行を含まない 1,900 文字超の行は分割されず、Discord の上限（2,000 文字）を超えて投稿に失敗する。プロンプトで応答は 400 文字以内に抑えているため、通常は起きない。</dd>
+        <dt>Gateway 切断中のメッセージ</dt>
+        <dd>セッションを再開できない切断の間に届いたメッセージには応答しない。Mastodon のような、取りこぼした通知を後から取得する仕組みはない。</dd>
+        <dt>過去の画像を参照できない</dt>
+        <dd>Discord では、スレッドの続きで過去のメッセージの画像をモデルに渡さない。「さっきの画像」について尋ねられても、モデルはボット自身の過去の応答に書かれた内容からしか答えられない。参照する手段（失効した URL の再取得など）は別途検討する。</dd>
+        <dt>DM での会話の継続</dt>
+        <dd>返信機能を使わない DM は、毎回新しいスレッドになる。直近の会話は過去の会話として文脈に入るので、会話はある程度続く。それでも、同じスレッドとして扱う方が自然な場面がある。</dd>
+        <dt>汎用の対応表への移行</dt>
+        <dd>プラットフォームが 3 つ以上になる場合は、プラットフォーム別の対応表をやめ、汎用の対応表 1 つにまとめるか再検討する。</dd>
+      </dl>
+
+    </article>
+
+    <footer class="doc-footer">
+      <p>Discord 連携とプラットフォーム横断のユーザー識別 — v1.1</p>
+      <p>最終更新: 2026-11-28</p>
+    </footer>
+
+  </div>
+</div>
+
+<script src="https://cdn.jsdelivr.net/gh/osak/ai-doc-template@v0.3.0/assets/doc.js" defer></script>
+</body>
+</html>

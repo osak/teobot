@@ -40,6 +40,7 @@ func TestConvertToMessage(t *testing.T) {
 					Name: "osa_k",
 				},
 				Timestamp: mustParseTime("2026-01-22T23:45:01+09:00"),
+				Channel:   teobot.ChannelTypeMastodon,
 				RawMeta: map[teobot.ChannelType]any{
 					teobot.ChannelTypeMastodon: map[string]string{
 						"status_id": "foo",
@@ -61,6 +62,36 @@ func TestConvertToMessage(t *testing.T) {
 		}
 		if len(changelog) > 0 {
 			t.Errorf("%d: got %+v\ndiff:%+v", i, msg, changelog)
+		}
+	}
+}
+
+func TestReplyVisibility(t *testing.T) {
+	testCases := []struct {
+		name      string
+		status    string
+		ancestors []string
+		expected  string
+	}{
+		{"no thread", "public", nil, "public"},
+		{"unlisted status", "unlisted", nil, "unlisted"},
+		{"public reply in followers-only thread", "public", []string{"public", "private"}, "private"},
+		{"public reply in direct thread", "public", []string{"direct", "public"}, "direct"},
+		{"unlisted ancestor", "public", []string{"public", "unlisted"}, "unlisted"},
+		{"narrowest of the status", "direct", []string{"public"}, "direct"},
+		{"unknown visibility", "public", []string{"limited"}, "direct"},
+		{"empty visibility", "", nil, "direct"},
+	}
+	for _, tc := range testCases {
+		var tree *Context
+		if tc.ancestors != nil {
+			tree = &Context{}
+			for _, v := range tc.ancestors {
+				tree.Ancestors = append(tree.Ancestors, &Status{Visibility: v})
+			}
+		}
+		if got := replyVisibility(&Status{Visibility: tc.status}, tree); got != tc.expected {
+			t.Errorf("%s: got %s, want %s", tc.name, got, tc.expected)
 		}
 	}
 }

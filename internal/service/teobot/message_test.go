@@ -1,6 +1,11 @@
 package teobot
 
-import "testing"
+import (
+	"slices"
+	"testing"
+
+	"github.com/osak/teobot/internal/service/chatgpt"
+)
 
 func TestToInputText(t *testing.T) {
 	type testCase struct {
@@ -24,5 +29,18 @@ func TestToInputText(t *testing.T) {
 		if res != tc.expected {
 			t.Errorf("%d: text mismatch; expected %s, got %s", i, tc.expected, res)
 		}
+	}
+}
+
+func TestToChatGptMessageIncludesTransientImages(t *testing.T) {
+	m := Message{Text: "hi", ImageUrls: []string{"saved"}, TransientImageUrls: []string{"transient"}}
+	var got []string
+	for _, c := range m.ToChatGptMessage(chatgpt.RoleUser).Content {
+		if img, ok := c.(chatgpt.InputImage); ok {
+			got = append(got, img.ImageUrl)
+		}
+	}
+	if want := []string{"saved", "transient"}; !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }

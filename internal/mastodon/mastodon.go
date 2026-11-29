@@ -57,6 +57,15 @@ type Status struct {
 	Visibility         string             `json:"visibility"`
 	MediaAttachments   []*MediaAttachment `json:"media_attachments"`
 	CreatedAt          string             `json:"created_at"`
+	Mentions           []Mention          `json:"mentions"`
+}
+
+// Mention represents an account mentioned in a status
+type Mention struct {
+	ID       string `json:"id"`
+	Username string `json:"username"`
+	URL      string `json:"url"`
+	Acct     string `json:"acct"`
 }
 
 // PartialStatus contains a subset of Status fields for history
@@ -419,6 +428,13 @@ func NormalizeStatusContent(status *Status) string {
 	content += fmt.Sprintf("Account: %s (%s)\n", status.Account.Acct, status.Account.DisplayName)
 	content += fmt.Sprintf("Posted At: %s\n", status.CreatedAt)
 	content += fmt.Sprintf("Visibility: %s\n", status.Visibility)
+	if len(status.Mentions) > 0 {
+		accts := make([]string, len(status.Mentions))
+		for i, m := range status.Mentions {
+			accts[i] = m.Acct
+		}
+		content += fmt.Sprintf("Mentions: %s\n", strings.Join(accts, ", "))
+	}
 	content += "</metadata>\n"
 
 	return content

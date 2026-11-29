@@ -7,7 +7,9 @@ import (
 	"log/slog"
 	"os"
 	"path"
+	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -22,6 +24,7 @@ type TeobotBinding struct {
 	teobot             *teobot.Teobot
 	mastodon           Client
 	myAccountID        string
+	myAccountNumericID string
 	lastNotificationID string
 	dataStoragePath    string
 	queries            *db.Queries
@@ -41,6 +44,7 @@ func NewTeobotBinding(t *teobot.Teobot, mastodon Client, dataStoragePath string,
 		teobot:             t,
 		mastodon:           mastodon,
 		myAccountID:        acct.Acct,
+		myAccountNumericID: acct.ID,
 		lastNotificationID: "",
 		dataStoragePath:    dataStoragePath,
 		queries:            queries,
@@ -179,6 +183,82 @@ func (t *TeobotBinding) ReconcileThread(ctx context.Context, tree *Context) (uui
 	return threadID, nil
 }
 
+// isMe reports whether the mentioned account is the bot itself.
+func (t *TeobotBinding) isMe(mention Mention) bool {
+	if t.myAccountNumericID != "" && mention.ID == t.myAccountNumericID {
+		return true
+	}
+	return strings.EqualFold(mention.Acct, t.myAccountID)
+}
+
+// replyRecipients returns the accounts the reply to the status is addressed to: the author of the status first,
+// followed by the accounts mentioned in the status that the model chose in requested.
+// If requested is nil (the model didn't specify), all the mentioned accounts are included, so that the reply goes to
+// the same people as the status.
+// Only the accounts mentioned in the status can be added, so that the reply never involves anyone who couldn't see
+// the status, nor random people the model came up with.
+func (t *TeobotBinding) replyRecipients(status *Status, requested []string) []string {
+	recipients := []string{status.Account.Acct}
+	added := func(acct string) bool {
+		for _, r := range recipients {
+			if strings.EqualFold(r, acct) {
+				return true
+			}
+		}
+		return false
+	}
+	wanted := func(acct string) bool {
+		if requested == nil {
+			return true
+		}
+		for _, r := range requested {
+			if strings.EqualFold(strings.TrimPrefix(strings.TrimSpace(r), "@"), acct) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, mention := range status.Mentions {
+		if mention.Acct == "" || t.isMe(mention) || added(mention.Acct) || !wanted(mention.Acct) {
+			continue
+		}
+		recipients = append(recipients, mention.Acct)
+	}
+	return recipients
+}
+
+// requestedRecipients returns the accounts the model asked to reply to, or nil if it didn't specify.
+func requestedRecipients(response *teobot.TalkResponse) []string {
+	meta, err := response.Meta()
+	if err != nil {
+		// The error is already recorded in PostableText. Fall back to the default recipients.
+		slog.Warn("Failed to parse responseMeta", "error", err)
+		return nil
+	}
+	if meta == nil || meta.ReplyTo == nil {
+		return nil
+	}
+	return meta.ReplyTo
+}
+
+// mentionPrefix builds the mentions put at the beginning of each status of the reply.
+func mentionPrefix(recipients []string) string {
+	var b strings.Builder
+	for _, r := range recipients {
+		b.WriteString("@")
+		b.WriteString(r)
+		b.WriteString(" ")
+	}
+	return b.String()
+}
+
+// splitLimit returns the maximum length of the text in each status of the reply, leaving room for the mentions.
+func splitLimit(prefix string) int {
+	const maxLen = 460
+	const minLen = 200
+	return max(maxLen-utf8.RuneCountInString(prefix), minLen)
+}
+
 func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResponse, replyTo *Status, visibility string) (*Status, error) {
 	// Remove <responseMeta>...</responseMeta> section from the response
 	content := response.PostableText(ctx)
@@ -186,11 +266,14 @@ func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResp
 	// Sanitize response message to avoid accidentally mention random people
 	sanitized := utext.ReplaceAll(utext.New(content), "@", "@ ")
 
+	recipients := t.replyRecipients(replyTo, requestedRecipients(response))
+	prefix := mentionPrefix(recipients)
+
 	// Split utext into chunks to fit to character limit of Mastodon
 	texts := []*utext.Text{sanitized}
-	if sanitized.Len() > 450 {
+	if limit := splitLimit(prefix); sanitized.Len() > limit {
 		ts := textsplit.NewTextSplitService(nil)
-		newTexts, err := ts.SplitText(sanitized, 450)
+		newTexts, err := ts.SplitText(sanitized, limit)
 		if err != nil {
 			return nil, fmt.Errorf("split text: %w", err)
 		}
@@ -201,7 +284,7 @@ func (t *TeobotBinding) postReply(ctx context.Context, response *teobot.TalkResp
 	var lastStatus *Status
 	inReplyToId := replyTo.ID
 	for _, text := range texts {
-		body := fmt.Sprintf("@%s %s", replyTo.Account.Acct, text)
+		body := prefix + text.String()
 		newStatus, err := t.mastodon.PostStatus(body, &PostStatusOpt{
 			ReplyToID:  inReplyToId,
 			Visibility: visibility,

@@ -98,14 +98,14 @@ func TestReplyVisibility(t *testing.T) {
 }
 
 func TestReplyRecipients(t *testing.T) {
-	binding := TeobotBinding{myAccountID: "teobot", myAccountNumericID: "1"}
+	binding := TeobotBinding{myAccountID: "teobot"}
 	status := &Status{
 		Account: Account{Acct: "alice"},
 		Mentions: []Mention{
-			{ID: "1", Acct: "teobot"},
-			{ID: "2", Acct: "bob"},
-			{ID: "3", Acct: "carol@example.com"},
-			{ID: "4", Acct: "alice"},
+			{Acct: "teobot"},
+			{Acct: "bob"},
+			{Acct: "carol@example.com"},
+			{Acct: "alice"},
 		},
 	}
 	testCases := []struct {

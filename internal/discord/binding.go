@@ -95,7 +95,11 @@ func (b *TeobotBinding) Run(ctx context.Context) error {
 	}
 	slog.Info("Connected to Discord", slog.String("botUserID", b.botUserID))
 
-	<-ctx.Done()
+	teobot.Poll(ctx, func() {
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.teobot.CheckTimers(ctx, teobot.ChannelTypeDiscord, b.deliverTimer)
+	})
 	if err := b.session.Close(); err != nil {
 		slog.Error("Failed to close discord session", "error", err)
 	}
@@ -338,6 +342,7 @@ func (b *TeobotBinding) GenerateResponse(ctx context.Context, m *discordgo.Messa
 	slog.Info(fmt.Sprintf("resolved user: %v", *user))
 
 	message := b.convertToMessage(m, user, loc)
+	message.TimerSource = &teobot.TimerSource{AccountID: m.Author.ID, ReplyTo: m.ID}
 	return b.teobot.Talk(ctx, replyToMessageID, message, teobot.DiscordDestination(loc))
 }
 
@@ -409,6 +414,16 @@ func (b *TeobotBinding) ReplyAndPost(ctx context.Context, m *discordgo.Message) 
 		return err
 	}
 
+	return b.postAndRecord(ctx, res, m, loc)
+}
+
+func (b *TeobotBinding) deliverTimer(ctx context.Context, source teobot.TimerSource, dest teobot.Destination, res *teobot.TalkResponse) error {
+	loc := dest.Discord
+	m := &discordgo.Message{ID: source.ReplyTo, ChannelID: loc.ChannelID, GuildID: loc.GuildID}
+	return b.postAndRecord(ctx, res, m, loc)
+}
+
+func (b *TeobotBinding) postAndRecord(ctx context.Context, res *teobot.TalkResponse, m *discordgo.Message, loc teobot.DiscordLocation) error {
 	posted, err := b.postReply(ctx, res, m)
 	// Record whatever has been posted, so that replies to them can be traced back to the thread.
 	if len(posted) > 0 {

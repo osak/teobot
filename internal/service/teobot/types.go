@@ -81,9 +81,11 @@ func (u *User) Equal(other *User) bool {
 }
 
 type Message struct {
-	ID        uuid.UUID
-	Text      string
-	ImageUrls []string
+	// TimerSource is supplied only by the platform handling a live message.
+	TimerSource *TimerSource `json:"-"`
+	ID          uuid.UUID
+	Text        string
+	ImageUrls   []string
 	// TransientImageUrls are images shown to the model only when generating the response to this message.
 	// Unlike ImageUrls, they are not saved, so they don't appear when the thread is continued later.
 	TransientImageUrls []string

@@ -12,7 +12,6 @@ import (
 	"os/signal"
 	"sync"
 	"syscall"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -73,20 +72,12 @@ func (app *app) runMastodon(ctx context.Context) error {
 		return err
 	}
 
-	for {
-		slog.Info("Processing new replies...")
+	teobot.Poll(ctx, func() {
 		if err := binding.Run(ctx); err != nil {
 			slog.Error("Failed to process new replies", "error", err)
 		}
-
-		slog.Info("Done. Waiting for 30 seconds before next check...")
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(30 * time.Second):
-			// Continue
-		}
-	}
+	})
+	return ctx.Err()
 }
 
 func (app *app) runDiscord(ctx context.Context) error {

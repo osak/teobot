@@ -12,6 +12,36 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
+const claimDueTimer = `-- name: ClaimDueTimer :one
+UPDATE timers SET due_at = now() + interval '5 minutes', attempts = attempts + 1
+WHERE id = (
+    SELECT t.id FROM timers t
+    WHERE t.platform = $1 AND t.due_at <= now()
+    ORDER BY t.due_at
+    LIMIT 1 FOR UPDATE SKIP LOCKED
+)
+RETURNING id, platform, account_id, slot, thread_id, reply_to, destination, reminder, due_at, attempts
+`
+
+// Move the next attempt forward so no transaction is held across network calls.
+func (q *Queries) ClaimDueTimer(ctx context.Context, platform string) (Timer, error) {
+	row := q.db.QueryRow(ctx, claimDueTimer, platform)
+	var i Timer
+	err := row.Scan(
+		&i.ID,
+		&i.Platform,
+		&i.AccountID,
+		&i.Slot,
+		&i.ThreadID,
+		&i.ReplyTo,
+		&i.Destination,
+		&i.Reminder,
+		&i.DueAt,
+		&i.Attempts,
+	)
+	return i, err
+}
+
 const countChatgptMessagesByUserId = `-- name: CountChatgptMessagesByUserId :one
 SELECT COUNT(*)
 FROM chatgpt_messages
@@ -205,6 +235,47 @@ func (q *Queries) CreateMastodonUserMapping(ctx context.Context, arg CreateMasto
 	return err
 }
 
+const createTimer = `-- name: CreateTimer :execrows
+INSERT INTO timers (id, platform, account_id, slot, thread_id, reply_to, destination, reminder, due_at)
+SELECT $1, $2, $3, candidate.slot, $4, $5, $6, $7, $8
+FROM generate_series(1, 3) AS candidate(slot)
+WHERE NOT EXISTS (
+    SELECT 1 FROM timers t
+    WHERE t.platform = $2 AND t.account_id = $3 AND t.slot = candidate.slot
+)
+LIMIT 1
+ON CONFLICT DO NOTHING
+`
+
+type CreateTimerParams struct {
+	ID          uuid.UUID
+	Platform    string
+	AccountID   string
+	ThreadID    uuid.UUID
+	ReplyTo     string
+	Destination []byte
+	Reminder    string
+	DueAt       pgtype.Timestamptz
+}
+
+// The unique slot constraint enforces the account limit even for concurrent requests.
+func (q *Queries) CreateTimer(ctx context.Context, arg CreateTimerParams) (int64, error) {
+	result, err := q.db.Exec(ctx, createTimer,
+		arg.ID,
+		arg.Platform,
+		arg.AccountID,
+		arg.ThreadID,
+		arg.ReplyTo,
+		arg.Destination,
+		arg.Reminder,
+		arg.DueAt,
+	)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
+}
+
 const createUser = `-- name: CreateUser :exec
 INSERT INTO users (id, name)
 VALUES($1, $2)
@@ -217,6 +288,15 @@ type CreateUserParams struct {
 
 func (q *Queries) CreateUser(ctx context.Context, arg CreateUserParams) error {
 	_, err := q.db.Exec(ctx, createUser, arg.ID, arg.Name)
+	return err
+}
+
+const deleteTimer = `-- name: DeleteTimer :exec
+DELETE FROM timers WHERE id = $1
+`
+
+func (q *Queries) DeleteTimer(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, deleteTimer, id)
 	return err
 }
 

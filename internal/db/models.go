@@ -84,6 +84,19 @@ type MastodonUserMapping struct {
 	UpdatedAt         pgtype.Timestamptz
 }
 
+type Timer struct {
+	ID          uuid.UUID
+	Platform    string
+	AccountID   string
+	Slot        int32
+	ThreadID    uuid.UUID
+	ReplyTo     string
+	Destination []byte
+	Reminder    string
+	DueAt       pgtype.Timestamptz
+	Attempts    int32
+}
+
 type User struct {
 	ID        uuid.UUID
 	Name      string

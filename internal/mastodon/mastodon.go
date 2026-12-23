@@ -62,10 +62,7 @@ type Status struct {
 
 // Mention represents an account mentioned in a status
 type Mention struct {
-	ID       string `json:"id"`
-	Username string `json:"username"`
-	URL      string `json:"url"`
-	Acct     string `json:"acct"`
+	Acct string `json:"acct"`
 }
 
 // PartialStatus contains a subset of Status fields for history

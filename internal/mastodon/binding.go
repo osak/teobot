@@ -24,7 +24,6 @@ type TeobotBinding struct {
 	teobot             *teobot.Teobot
 	mastodon           Client
 	myAccountID        string
-	myAccountNumericID string
 	lastNotificationID string
 	dataStoragePath    string
 	queries            *db.Queries
@@ -44,7 +43,6 @@ func NewTeobotBinding(t *teobot.Teobot, mastodon Client, dataStoragePath string,
 		teobot:             t,
 		mastodon:           mastodon,
 		myAccountID:        acct.Acct,
-		myAccountNumericID: acct.ID,
 		lastNotificationID: "",
 		dataStoragePath:    dataStoragePath,
 		queries:            queries,
@@ -183,14 +181,6 @@ func (t *TeobotBinding) ReconcileThread(ctx context.Context, tree *Context) (uui
 	return threadID, nil
 }
 
-// isMe reports whether the mentioned account is the bot itself.
-func (t *TeobotBinding) isMe(mention Mention) bool {
-	if t.myAccountNumericID != "" && mention.ID == t.myAccountNumericID {
-		return true
-	}
-	return strings.EqualFold(mention.Acct, t.myAccountID)
-}
-
 // replyRecipients returns the accounts the reply to the status is addressed to: the author of the status first,
 // followed by the accounts mentioned in the status that the model chose in requested.
 // If requested is nil (the model didn't specify), all the mentioned accounts are included, so that the reply goes to
@@ -219,7 +209,7 @@ func (t *TeobotBinding) replyRecipients(status *Status, requested []string) []st
 		return false
 	}
 	for _, mention := range status.Mentions {
-		if mention.Acct == "" || t.isMe(mention) || added(mention.Acct) || !wanted(mention.Acct) {
+		if mention.Acct == "" || strings.EqualFold(mention.Acct, t.myAccountID) || added(mention.Acct) || !wanted(mention.Acct) {
 			continue
 		}
 		recipients = append(recipients, mention.Acct)
@@ -235,7 +225,7 @@ func requestedRecipients(response *teobot.TalkResponse) []string {
 		slog.Warn("Failed to parse responseMeta", "error", err)
 		return nil
 	}
-	if meta == nil || meta.ReplyTo == nil {
+	if meta == nil {
 		return nil
 	}
 	return meta.ReplyTo

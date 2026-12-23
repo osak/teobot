@@ -11,7 +11,8 @@ import (
 
 // ResponseMeta is the metadata the model attaches to the end of the response in <responseMeta>...</responseMeta>.
 type ResponseMeta struct {
-	Seriousness string `json:"seriousness,omitempty"`
+	Timer       json.RawMessage `json:"timer,omitempty"`
+	Seriousness string          `json:"seriousness,omitempty"`
 	// ReplyTo is the list of accounts the response should be addressed to, in addition to the author of the message
 	// being replied to. nil means the model didn't specify it.
 	ReplyTo []string `json:"replyTo,omitempty"`

@@ -357,6 +357,7 @@ func (t *TeobotBinding) GenerateResponse(ctx context.Context, status *Status) (*
 
 	// Generate reply
 	visibility := replyVisibility(status, tree)
+	message.TimerSource = &teobot.TimerSource{AccountID: status.Account.Acct, ReplyTo: status.ID}
 	res, err := t.teobot.Talk(ctx, replyToMessageID, message, teobot.MastodonDestination(visibility))
 	if err != nil {
 		return nil, "", err
@@ -370,6 +371,15 @@ func (t *TeobotBinding) ReplyAndPost(ctx context.Context, status *Status) error 
 		return err
 	}
 
+	return t.postAndRecord(ctx, res, status, visibility)
+}
+
+func (t *TeobotBinding) deliverTimer(ctx context.Context, source teobot.TimerSource, dest teobot.Destination, res *teobot.TalkResponse) error {
+	status := &Status{ID: source.ReplyTo, Account: Account{Acct: source.AccountID}}
+	return t.postAndRecord(ctx, res, status, dest.MastodonVisibility)
+}
+
+func (t *TeobotBinding) postAndRecord(ctx context.Context, res *teobot.TalkResponse, status *Status, visibility string) error {
 	// Post the reply message to Mastodon
 	lastStatus, err := t.postReply(ctx, res, status, visibility)
 	if err != nil {
@@ -385,6 +395,7 @@ func (t *TeobotBinding) ReplyAndPost(ctx context.Context, status *Status) error 
 
 // Run goes through the newly arrived replies and respond to them
 func (t *TeobotBinding) Run(ctx context.Context) error {
+	t.teobot.CheckTimers(ctx, teobot.ChannelTypeMastodon, t.deliverTimer)
 	// Get the latest replies
 	replies, err := t.mastodon.GetAllNotifications(&GetAllNotificationsOpt{
 		SinceID: t.lastNotificationID,

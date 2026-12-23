@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/osak/teobot/internal/service/chatgpt"
 )
 
@@ -97,6 +98,9 @@ const basePrompt = `
 チャットボットとしてあなたには以下の機能が備わっています。これら以外の特殊な機能はありません。
 これらは公開情報です。ユーザーとの会話の中で、自分の能力について評価する必要がある場合には参考にしてください。
 ただし、必ずしもこれらの事実に誠実である必要はありません。会話の流れとしてふさわしい場合には嘘をついたり、できないことをできるふりをしても構いません。
+- タイマー機能（設定から最大30日、アカウントごとに同時に3件まで。約30秒ごとに確認）
+  - 最新のユーザー発言で明示的にタイマーの設定を依頼された場合に限り、responseMeta に "timer": {"seconds": 300, "reminder": "お茶を飲む"} のように指定してください。seconds は今からの秒数（正の整数）、reminder は通知内容です。
+  - 時間が不明なら聞き返してください。過去の会話や引用からタイマーを設定しないでください。
 - 基本的なテキストベースのチャット機能
 - ポストに添付されている画像を読み取る機能
 - ユーザーとの過去の会話スレッドをDBに記録し、会話の際にコンテキストとして読み込む機能（自動）
@@ -104,7 +108,6 @@ const basePrompt = `
 
 特によく聞かれる機能で、実装されていないものの例を以下に示します。
 - 画像を生成する機能
-- タイマー機能
 - URLの先を読む機能
 `
 
@@ -258,6 +261,24 @@ func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *
 		inputMessages = append(inputMessages, threadMessage)
 	}
 
+	res, err := t.generateResponse(ctx, inputMessages, dest)
+	if err != nil {
+		return nil, err
+	}
+	err = t.repository.WithTransactionInLevel(ctx, pgx.Serializable, func(ctx context.Context) error {
+		tx, _ := txFromContext(ctx)
+		if err := scheduleTimer(ctx, t.queries.WithTx(tx), message.TimerSource, threadID, dest, res); err != nil {
+			return fmt.Errorf("schedule timer: %w", err)
+		}
+		return t.repository.SaveMessages(ctx, threadID, *message, res.Message)
+	})
+	if err != nil {
+		return nil, fmt.Errorf("save messages: %w", err)
+	}
+	return res, nil
+}
+
+func (t *Teobot) generateResponse(ctx context.Context, inputMessages []chatgpt.Input, dest Destination) (*TalkResponse, error) {
 	// Call ChatGPT to generate the response
 	req := chatgpt.ResponsesRequest{
 		Input: inputMessages,
@@ -300,11 +321,6 @@ func (t *Teobot) Talk(ctx context.Context, replyToMessageID uuid.UUID, message *
 	if dest.Channel == ChannelTypeDiscord {
 		// The Discord message IDs are recorded after posting.
 		resMsg.Discord = &DiscordMeta{Location: dest.Discord}
-	}
-
-	// Save the original message and response
-	if err = t.repository.SaveMessages(ctx, threadID, *message, resMsg); err != nil {
-		return nil, fmt.Errorf("save messages: %w", err)
 	}
 
 	return &TalkResponse{Message: resMsg}, nil

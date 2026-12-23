@@ -31,6 +31,7 @@ services:
       - POSTGRES_USER=teobot
       - POSTGRES_PASSWORD=teo
       - POSTGRES_DB=teobot
+    restart: always
 
 volumes:
   db-data:
